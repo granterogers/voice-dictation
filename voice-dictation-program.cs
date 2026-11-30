@@ -136,8 +136,16 @@ class AppSettings
     // 0 = never stop automatically (end it with a click or the hotkey).
     public int SilenceTimeoutSec { get; set; } = 5;
 
-    // Light/dark for every window, including the overlay.
+    // Light/dark for every window, including the overlay. This stays the *effective*
+    // mode — the overlay and tray menu read it directly and know nothing about
+    // following Windows — while ThemeMode records what the user actually chose.
     public bool DarkTheme { get; set; } = true;
+
+    // "Auto" (follow Windows, the default for a new install), "Light" or "Dark".
+    // Existing installs have no value for this and would deserialize to null, which
+    // must keep their saved DarkTheme rather than silently switching them to Auto —
+    // see TrayApp where it is resolved.
+    public string ThemeMode { get; set; }
 
     // false = Groq cloud (default). true = local models only, nothing leaves the PC.
     public bool OfflineMode { get; set; } = false;
@@ -1025,7 +1033,7 @@ sealed class TrayApp : ApplicationContext
     public TrayApp()
     {
         _settings = AppSettings.Load();
-        Theme.Apply(_settings.DarkTheme);
+        InitTheme();
         // 30s was too short once recordings could run long: a big WAV upload plus Whisper
         // could exceed it, and the catch fell back to a partial live preview.
         _http = new HttpClient { Timeout = TimeSpan.FromSeconds(180) };
@@ -1122,28 +1130,70 @@ sealed class TrayApp : ApplicationContext
             => new(text, null, onClick) { Padding = new Padding(4, 3, 4, 3) };
     }
 
-    private void OpenGuide()
+    // ------------------------------------------------------- theme and settings UI
+
+    // The Settings and Guide windows are WPF (docs\UI-STYLE.md); everything else here
+    // stays WinForms. Ui\WpfHost.cs explains how the two coexist in one process.
+    private void InitTheme()
     {
-        using var g = new GuideForm(_settings);
-        g.ShowDialog();
+        // ThemeMode is absent on installs made before it existed. Their saved
+        // DarkTheme is a real choice and must be honoured rather than being replaced
+        // by Auto, which could flip the app to light on first run after an update.
+        var preference = Enum.TryParse<Ui.ThemePreference>(_settings.ThemeMode, out var p)
+            ? p
+            : (_settings.DarkTheme ? Ui.ThemePreference.Dark : Ui.ThemePreference.Light);
+
+        Ui.WpfHost.Ensure(preference);
+        Ui.SettingsContext.Settings = _settings;
+
+        // WPF decides the effective mode (it is the only part that knows what Windows
+        // is set to); the WinForms palette, overlay and tray menu follow it.
+        Ui.WpfHost.Theme.EffectiveThemeChanged += dark =>
+        {
+            if (Theme.IsDark == dark && _settings.DarkTheme == dark) return;
+            _settings.DarkTheme = dark;
+            Theme.Apply(dark);
+
+            // The overlay's colours are stored per theme, so switching mode adopts the
+            // matching set — leaving a dark overlay under a light interface reads as a
+            // bug rather than a preference.
+            var ov = Theme.OverlayDefaults(dark);
+            _settings.OverlayBgR = ov.Bg.R; _settings.OverlayBgG = ov.Bg.G; _settings.OverlayBgB = ov.Bg.B;
+            _settings.TextColorR = ov.Text.R; _settings.TextColorG = ov.Text.G; _settings.TextColorB = ov.Text.B;
+            _settings.StatusColorR = ov.Status.R; _settings.StatusColorG = ov.Status.G; _settings.StatusColorB = ov.Status.B;
+
+            ApplyLiveSettings(_settings);
+        };
+
+        Ui.SettingsContext.Changed += ApplyLiveSettings;
+        Ui.SettingsContext.GuideRequested += OpenGuide;
+        Ui.SettingsContext.PreviewRequested += ToggleOverlayPreview;
+
+        Theme.Apply(_settings.DarkTheme);
     }
 
-    private void OpenSettings()
+    // There is no Save button any more: every change arrives here the moment it is
+    // made and has to reach the running app at once.
+    private void ApplyLiveSettings(AppSettings s)
     {
-        // A theme switch rebuilds the window rather than re-tinting every stock control
-        // in place; SettingsForm signals that with DialogResult.Retry.
-        while (true)
-        {
-            using var f = new SettingsForm(_settings);
-            var result = f.ShowDialog();
+        _settings = s;
+        _overlay.ApplyColors(s);
+        _trayIcon.ContextMenuStrip = BuildMenu();
+    }
 
-            _settings = AppSettings.Load();
-            Theme.Apply(_settings.DarkTheme);
-            _overlay.ApplyColors(_settings);
-            _trayIcon.ContextMenuStrip = BuildMenu();
+    private void OpenGuide() => Ui.WpfHost.Show(() => new Ui.GuideWindow());
 
-            if (result != DialogResult.Retry) return;
-        }
+    private void OpenSettings() => Ui.WpfHost.Show(() => new Ui.SettingsWindow());
+
+    // The Overlay page shows the real overlay rather than a mock-up, so what is being
+    // adjusted is what will be seen. Asking again hides it.
+    private void ToggleOverlayPreview()
+    {
+        if (_isRecording) return;   // never fight a real dictation for the window
+        if (_overlay.Visible) { _overlay.HideOverlay(); return; }
+        _overlay.ApplyColors(_settings);
+        _overlay.ShowOverlay("Listening");
+        _overlay.SetText("This is how your words will look while you speak.");
     }
 
     // A dictation cycle has three distinct phases. _isRecording spans the whole cycle,

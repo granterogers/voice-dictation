@@ -1,0 +1,89 @@
+<Page x:Class="VoiceDictation.Ui.Pages.GeneralPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="General">
+    <StackPanel Margin="32,16,32,32">
+        <TextBlock Style="{StaticResource PageTitle}" Text="General" />
+        <TextBlock Style="{StaticResource PageSubtitle}"
+                   Text="Where your speech is turned into text, and when listening stops. Changes save as you make them." />
+
+        <!-- Two choices that need explaining: a CardBorder with radio buttons (§4). -->
+        <Border Style="{StaticResource CardBorder}">
+            <StackPanel>
+                <!-- A Grid, not a horizontal StackPanel: a StackPanel measures its
+                     children with infinite width, so the caption never wraps and is
+                     cut off at the card edge instead. -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <ui:SymbolIcon Grid.Column="0" Style="{StaticResource CardIcon}" Symbol="Cloud24" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Where your speech is processed" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Applies to both the words you see as you speak and the final text." />
+                    </StackPanel>
+                </Grid>
+
+                <RadioButton x:Name="ModeCloud" Style="{StaticResource ChoiceRadio}"
+                             GroupName="Mode" Checked="ModeChanged"
+                             AutomationProperties.Name="Send recordings to the cloud">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Send recordings to the cloud" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Uses Groq. Faster and more accurate, and needs an internet connection. Recommended." />
+                    </StackPanel>
+                </RadioButton>
+
+                <RadioButton x:Name="ModeOffline" Style="{StaticResource ChoiceRadio}"
+                             GroupName="Mode" Checked="ModeChanged"
+                             AutomationProperties.Name="Keep everything on this PC">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Keep everything on this PC" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Works without internet and nothing is sent anywhere. Slower, and needs about 1.8 GB of models." />
+                    </StackPanel>
+                </RadioButton>
+
+                <TextBlock x:Name="ModeStatus" Style="{StaticResource RowCaption}" Margin="36,12,0,0" />
+
+                <ui:Button x:Name="InstallButton" Margin="36,10,0,2" Appearance="Primary"
+                           Visibility="Collapsed" Click="InstallClicked"
+                           Icon="{ui:SymbolIcon ArrowDownload24}" Content="Set up offline" />
+            </StackPanel>
+        </Border>
+
+        <!-- A number in a range: slider plus its value, right-aligned in 80px (§4). -->
+        <ui:CardControl Icon="{ui:SymbolIcon Timer24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Stop listening after a pause" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="How long to keep listening once you stop speaking. Set it to zero to stop only when you click or press the hotkey." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <StackPanel Orientation="Horizontal">
+                <Slider x:Name="SilenceSlider" Width="160" VerticalAlignment="Center"
+                        Minimum="0" Maximum="30" IsSnapToTickEnabled="True" TickFrequency="1"
+                        ValueChanged="SilenceChanged"
+                        AutomationProperties.Name="Stop listening after a pause" />
+                <TextBlock x:Name="SilenceValue" Style="{StaticResource SliderValue}" />
+            </StackPanel>
+        </ui:CardControl>
+
+        <ui:CardControl Icon="{ui:SymbolIcon Mic24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Microphone" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Which microphone to record from. Takes effect on your next dictation." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ComboBox x:Name="DeviceBox" MinWidth="220" MaxWidth="300"
+                      SelectionChanged="DeviceChanged"
+                      AutomationProperties.Name="Microphone" />
+        </ui:CardControl>
+    </StackPanel>
+</Page>

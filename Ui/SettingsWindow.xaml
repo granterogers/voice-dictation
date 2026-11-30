@@ -1,0 +1,51 @@
+<ui:FluentWindow x:Class="VoiceDictation.Ui.SettingsWindow"
+                 xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+                 xmlns:pages="clr-namespace:VoiceDictation.Ui.Pages"
+                 Title="Voice Dictation"
+                 Width="920" Height="640" MinWidth="760" MinHeight="520"
+                 WindowStartupLocation="CenterScreen"
+                 WindowBackdropType="Mica"
+                 ExtendsContentIntoTitleBar="True"
+                 Foreground="{DynamicResource TextPrimaryBrush}">
+    <Grid>
+        <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+
+        <ui:TitleBar Grid.Row="0" Title="Voice Dictation" />
+
+        <!-- The NavigationView scrolls each page: pages have no ScrollViewer of their
+             own, which would take the page's full height, never scroll, and still
+             swallow the mouse wheel (docs\UI-STYLE.md §3). -->
+        <ui:NavigationView x:Name="RootNavigation" Grid.Row="1"
+                           PaneDisplayMode="Left" OpenPaneLength="220"
+                           IsBackButtonVisible="Collapsed" IsPaneToggleVisible="False"
+                           FrameMargin="0">
+            <ui:NavigationView.MenuItems>
+                <ui:NavigationViewItem Content="General"
+                                       Icon="{ui:SymbolIcon Settings24}"
+                                       TargetPageType="{x:Type pages:GeneralPage}" />
+                <ui:NavigationViewItem Content="Appearance"
+                                       Icon="{ui:SymbolIcon PaintBrush24}"
+                                       TargetPageType="{x:Type pages:AppearancePage}" />
+                <ui:NavigationViewItem Content="Sounds"
+                                       Icon="{ui:SymbolIcon Speaker224}"
+                                       TargetPageType="{x:Type pages:SoundsPage}" />
+                <ui:NavigationViewItem Content="Overlay"
+                                       Icon="{ui:SymbolIcon Window24}"
+                                       TargetPageType="{x:Type pages:OverlayPage}" />
+                <ui:NavigationViewItem Content="Cleanup"
+                                       Icon="{ui:SymbolIcon TextGrammarWand24}"
+                                       TargetPageType="{x:Type pages:CleanupPage}" />
+            </ui:NavigationView.MenuItems>
+            <ui:NavigationView.FooterMenuItems>
+                <ui:NavigationViewItem Content="About"
+                                       Icon="{ui:SymbolIcon Info24}"
+                                       TargetPageType="{x:Type pages:AboutPage}" />
+            </ui:NavigationView.FooterMenuItems>
+        </ui:NavigationView>
+    </Grid>
+</ui:FluentWindow>

@@ -243,11 +243,14 @@ dotnet test tests\VoiceDictation.Tests.csproj --no-restore
 | `LocalWhisper.cs` | Offline speech-to-text via whisper.cpp |
 | `LocalLlm.cs` | Finds and talks to a local llama.cpp server |
 | `LocalLlmHost.cs` | Starts one when there isn't one, reusing cached builds and models |
-| `SettingsForm.cs` / `GuideForm.cs` | Settings window and Getting Started guide |
-| `Theme.cs` / `AppIcons.cs` | Light/dark palette; icon drawing shared across the app |
-| `tests/` | xUnit suite, 60 cases |
+| `Ui/` | Settings and Getting started windows (WPF), and the one colour palette |
+| `Theme.cs` / `AppIcons.cs` | WinForms palette for the tray menu; icon drawing |
+| `tests/` | xUnit suite, 64 cases |
 
-Stack: .NET 8 · Windows Forms · NAudio · Whisper.net · Groq API · llama.cpp.
+Stack: .NET 8 · Windows Forms + WPF · NAudio · Whisper.net · WPF-UI · Groq API · llama.cpp.
+
+The Settings and Getting started windows follow [`docs/UI-STYLE.md`](docs/UI-STYLE.md):
+a Mica window, a left navigation rail, and one rounded card per setting.
 
 > **Working on this with an AI assistant?** Read [`AGENTS.md`](AGENTS.md) first — it is the
 > canonical instruction set, and [`HANDOVER.md`](HANDOVER.md) carries the engineering history

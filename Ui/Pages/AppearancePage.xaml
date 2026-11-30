@@ -1,0 +1,61 @@
+<Page x:Class="VoiceDictation.Ui.Pages.AppearancePage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="Appearance">
+    <StackPanel Margin="32,16,32,32">
+        <TextBlock Style="{StaticResource PageTitle}" Text="Appearance" />
+        <TextBlock Style="{StaticResource PageSubtitle}"
+                   Text="How light or dark the app looks. Changes save as you make them." />
+
+        <Border Style="{StaticResource CardBorder}">
+            <StackPanel>
+                <!-- A Grid, not a horizontal StackPanel: a StackPanel measures its
+                     children with infinite width, so the caption never wraps and is
+                     cut off at the card edge instead. -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <ui:SymbolIcon Grid.Column="0" Style="{StaticResource CardIcon}" Symbol="DarkTheme24" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Light or dark" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Applies to every window, including the one that shows your words as you speak." />
+                    </StackPanel>
+                </Grid>
+
+                <RadioButton x:Name="ThemeAuto" Style="{StaticResource ChoiceRadio}"
+                             GroupName="Theme" Checked="ThemeChanged"
+                             AutomationProperties.Name="Match Windows">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Match Windows" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Changes with your Windows setting, as soon as you switch it. Recommended." />
+                    </StackPanel>
+                </RadioButton>
+
+                <RadioButton x:Name="ThemeLight" Style="{StaticResource ChoiceRadio}"
+                             GroupName="Theme" Checked="ThemeChanged"
+                             AutomationProperties.Name="Always light">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Always light" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Stays light whatever Windows is set to." />
+                    </StackPanel>
+                </RadioButton>
+
+                <RadioButton x:Name="ThemeDark" Style="{StaticResource ChoiceRadio}"
+                             GroupName="Theme" Checked="ThemeChanged"
+                             AutomationProperties.Name="Always dark">
+                    <StackPanel>
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Always dark" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Stays dark whatever Windows is set to." />
+                    </StackPanel>
+                </RadioButton>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</Page>

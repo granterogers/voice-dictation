@@ -3,6 +3,13 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <!-- The Settings and Guide windows are WPF (docs\UI-STYLE.md); the tray, hotkey
+         window, audio capture and dictation overlay stay WinForms. Both frameworks in
+         one process is supported, and Ui\WpfHost.cs explains how the two loops coexist.
+         Measured cost of adding WPF to the published single file: about 5 MB. -->
+    <UseWPF>true</UseWPF>
+    <!-- With UseWPF and no App.xaml there is no generated entry point, so name ours. -->
+    <StartupObject>VoiceDictation.Program</StartupObject>
     <!-- Annotations only: makes `Type?` legal (silencing CS8632) without turning on the
          nullable *warnings*, which this file was never written against. -->
     <Nullable>annotations</Nullable>
@@ -21,6 +28,9 @@
     <!-- whisper.cpp in-process, for offline transcription. -->
     <PackageReference Include="Whisper.net" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
+    <!-- Fluent controls for the Settings and Guide windows. The one dependency
+         docs\UI-STYLE.md names, pinned to the version it names. -->
+    <PackageReference Include="WPF-UI" Version="4.3.0" />
   </ItemGroup>
 
   <!-- The SDK globs **/*.cs, which would otherwise pull the test sources into the app. -->

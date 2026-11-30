@@ -8,11 +8,13 @@ namespace VoiceDictation;
 // ============================================================================
 // Interface palette
 //
+// The WinForms half of the palette: the tray menu and the dictation overlay. The
+// Settings and Guide windows are WPF and read Ui\Tokens.xaml instead — both sides
+// come from Ui\Palette.cs, so there is still only one set of colours.
+//
 // Mutable rather than const so Light/Dark can be switched at runtime. Custom
-// controls (FlatSlider, Section, GradientPanel, CloseCircle, the menu renderer)
-// read these at paint time, so they follow a change on the next Invalidate;
-// stock controls have their colours assigned once and are re-applied by
-// Restyle().
+// controls (GradientPanel, CloseCircle, the menu renderer) read these at paint
+// time, so they follow a change on the next Invalidate.
 // ============================================================================
 static class Theme
 {
@@ -32,33 +34,38 @@ static class Theme
     public static void Apply(bool dark)
     {
         IsDark = dark;
-        if (dark)
-        {
-            Bg        = Color.FromArgb(26, 26, 32);
-            Card      = Color.FromArgb(34, 34, 42);
-            CardHover = Color.FromArgb(42, 42, 52);
-            CardEdge  = Color.FromArgb(54, 54, 64);
-            Field     = Color.FromArgb(46, 46, 56);
-            Text      = Color.FromArgb(232, 232, 238);
-            Muted     = Color.FromArgb(150, 150, 164);
-            Accent    = Color.FromArgb(86, 156, 255);
-        }
-        else
-        {
-            Bg        = Color.FromArgb(244, 245, 248);
-            Card      = Color.FromArgb(255, 255, 255);
-            CardHover = Color.FromArgb(236, 239, 245);
-            CardEdge  = Color.FromArgb(214, 218, 226);
-            Field     = Color.FromArgb(240, 241, 245);
-            Text      = Color.FromArgb(27, 29, 34);
-            Muted     = Color.FromArgb(105, 112, 128);
-            Accent    = Color.FromArgb(38, 108, 208);
-        }
+
+        // One palette for the whole app: these come from Ui\Palette.cs, which
+        // docs\UI-STYLE.md §2 defines and Ui\Tokens.xaml mirrors for the WPF windows.
+        // No colour is named twice, so the tray menu cannot drift away from Settings.
+        var m = Ui.Palette.For(dark);
+        Bg        = Ui.Palette.ToWinForms(m.SurfaceBase);
+        Card      = Ui.Palette.ToWinForms(m.SurfaceCard);
+        CardEdge  = Ui.Palette.ToWinForms(m.BorderSoft);
+        Text      = Ui.Palette.ToWinForms(m.TextPrimary);
+        Muted     = Ui.Palette.ToWinForms(m.TextSecondary);
+        Accent    = Ui.Palette.ToWinForms(Ui.Palette.AccentPrimary);
+
+        // Two shades the palette does not define, because WPF gets them from WPF-UI's
+        // own control templates and only the WinForms menu still needs them. Derived
+        // from the tokens rather than being new colours.
+        CardHover = Blend(Card, Text, dark ? 0.06 : 0.05);
+        Field     = Blend(Card, Text, dark ? 0.10 : 0.04);
     }
+
+    private static Color Blend(Color a, Color b, double t) => Color.FromArgb(
+        (int)Math.Round(a.R + (b.R - a.R) * t),
+        (int)Math.Round(a.G + (b.G - a.G) * t),
+        (int)Math.Round(a.B + (b.B - a.B) * t));
 
     // Overlay colours that go with each theme. Switching the theme adopts these,
     // since the overlay is the most visible surface and leaving it dark under a
     // light interface looks like a bug rather than a preference.
+    //
+    // These are deliberately NOT taken from the palette above. The dictation overlay
+    // was tuned by the user — size, transparency, colours — and was explicitly left
+    // out of the Fluent restyle, so it keeps its own values rather than shifting to
+    // the Settings window's surfaces.
     public static (Color Bg, Color Text, Color Status) OverlayDefaults(bool dark) => dark
         ? (Color.FromArgb(24, 24, 28), Color.FromArgb(230, 230, 230), Color.FromArgb(120, 180, 255))
         : (Color.FromArgb(248, 249, 252), Color.FromArgb(28, 30, 36), Color.FromArgb(36, 106, 205));

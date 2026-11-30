@@ -1,0 +1,55 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    xmlns:sys="clr-namespace:System;assembly=System.Runtime">
+    <!-- The one palette. Palette.cs holds the same hex values. ThemeService copies the
+         Light* or Dark* set into the plain names and rebuilds the *Brush entries when
+         Windows switches mode. Pages use only the *Brush keys, via DynamicResource. -->
+
+    <!-- Accent: the brand colour. Change these (and AccentText) to rebrand. -->
+    <Color x:Key="AccentPrimary">#1F6FEB</Color>
+    <Color x:Key="AccentLight">#5B9BFF</Color>
+    <Color x:Key="AccentDark">#134FB0</Color>
+    <SolidColorBrush x:Key="AccentPrimaryBrush" Color="{StaticResource AccentPrimary}" />
+    <SolidColorBrush x:Key="AccentLightBrush" Color="{StaticResource AccentLight}" />
+    <SolidColorBrush x:Key="AccentDarkBrush" Color="{StaticResource AccentDark}" />
+
+    <!-- Current mode (light until ThemeService says otherwise). -->
+    <Color x:Key="SurfaceBase">#F7F9FC</Color>
+    <Color x:Key="SurfaceCard">#FFFFFF</Color>
+    <Color x:Key="BorderSoft">#E3E8F0</Color>
+    <Color x:Key="TextPrimary">#0B1220</Color>
+    <Color x:Key="TextSecondary">#4A5568</Color>
+    <Color x:Key="AccentText">#1F6FEB</Color>
+    <SolidColorBrush x:Key="SurfaceBaseBrush" Color="#F7F9FC" />
+    <SolidColorBrush x:Key="SurfaceCardBrush" Color="#FFFFFF" />
+    <SolidColorBrush x:Key="BorderSoftBrush" Color="#E3E8F0" />
+    <SolidColorBrush x:Key="TextPrimaryBrush" Color="#0B1220" />
+    <SolidColorBrush x:Key="TextSecondaryBrush" Color="#4A5568" />
+    <SolidColorBrush x:Key="AccentTextBrush" Color="#1F6FEB" />
+
+    <!-- Type: Segoe UI Variable has optical sizes, Display for big text, Text for body. -->
+    <FontFamily x:Key="FontFamilyDisplay">Segoe UI Variable Display, Segoe UI Variable, Segoe UI</FontFamily>
+    <FontFamily x:Key="FontFamilyText">Segoe UI Variable Text, Segoe UI Variable, Segoe UI</FontFamily>
+    <sys:Double x:Key="FontSizeDisplay">28</sys:Double>
+    <sys:Double x:Key="FontSizeTitle">20</sys:Double>
+    <sys:Double x:Key="FontSizeBody">14</sys:Double>
+    <sys:Double x:Key="FontSizeCaption">12</sys:Double>
+
+    <CornerRadius x:Key="RadiusCard">8</CornerRadius>
+    <CornerRadius x:Key="RadiusControl">4</CornerRadius>
+
+    <Style x:Key="TextBody" TargetType="TextBlock">
+        <Setter Property="FontFamily" Value="{StaticResource FontFamilyText}" />
+        <Setter Property="FontSize" Value="{StaticResource FontSizeBody}" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimaryBrush}" />
+        <Setter Property="TextWrapping" Value="Wrap" />
+    </Style>
+    <Style x:Key="CardBorder" TargetType="Border">
+        <Setter Property="Background" Value="{DynamicResource SurfaceCardBrush}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource BorderSoftBrush}" />
+        <Setter Property="BorderThickness" Value="1" />
+        <Setter Property="CornerRadius" Value="{StaticResource RadiusCard}" />
+        <Setter Property="Padding" Value="16,14,16,10" />
+        <Setter Property="Margin" Value="0,0,0,8" />
+    </Style>
+</ResourceDictionary>

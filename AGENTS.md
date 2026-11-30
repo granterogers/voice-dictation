@@ -11,7 +11,8 @@
 
 ## 1. What this is
 
-A Windows system-tray app: C# / .NET 8 / Windows Forms, essentially one source file.
+A Windows system-tray app: C# / .NET 8. The tray, hotkeys, audio capture and the
+dictation overlay are Windows Forms; the Settings and Guide windows are WPF (§10).
 
 Press **Win+\\** or click the tray icon, speak, and the app transcribes via Groq Whisper,
 cleans the text up via a Groq chat model, and pastes the result at the cursor.
@@ -22,7 +23,7 @@ cleans the text up via a Groq chat model, and pastes the result at the cursor.
 | Working copy | `C:\Users\grant.rogers\My Apps\DEV\voice-dictation` |
 | Source | `voice-dictation-program.cs`, `voice-dictation.csproj` |
 | Build output | `bin\Release\net8.0-windows\win-x64\publish\VoiceDictation.exe` |
-| Stack | .NET 8 / WinForms / NAudio 2.2.1 / Groq API |
+| Stack | .NET 8 / WinForms + WPF / NAudio 2.2.1 / WPF-UI 4.3.0 / Groq API |
 
 ---
 
@@ -153,6 +154,51 @@ Two classes of bug in this codebase are invisible from reading the source:
   model that no longer exists; treat it as unverified.
 
 ---
+
+## 10. The interface
+
+The Settings and Guide windows follow **`docs/UI-STYLE.md`** — a Windows 11 Settings
+look: Mica window, 220px left navigation rail, one rounded card per setting with a
+plain-English caption, one blue accent. That file is the source of truth for every
+colour, size and label; do not approximate its values or invent new ones.
+
+- **Colours live in exactly two places**, `Ui/Palette.cs` and `Ui/Tokens.xaml`, which
+  mirror each other. `Theme.cs` (the WinForms palette for the tray menu) now reads
+  `Ui.Palette`, so the menu cannot drift from the Settings window. **No hex anywhere
+  else.**
+- **The dictation overlay is deliberately excluded** from the restyle, at the user's
+  request. `Theme.OverlayDefaults` keeps its own values on purpose.
+- **Settings apply as they are changed** — there is no Save button (UI-STYLE §1.4).
+  Pages mutate `Ui.SettingsContext.Settings` then call `Touch()`, which applies the
+  change live and coalesces the file write.
+- **Light/dark** is Auto (follow Windows), Light or Dark, stored in `ThemeMode`.
+  `DarkTheme` remains the *effective* mode, because the overlay and tray menu read it.
+
+### WPF inside WinForms — three traps, each already hit
+
+1. **No `App.xaml`.** WinForms owns `Main`, so `Ui/WpfHost.cs` creates an
+   `Application` (never `Run`s it) and merges WPF-UI's `ThemesDictionary` and
+   `ControlsDictionary` by hand. Omit them and every window opens **correctly sized,
+   correctly rounded and completely blank** — null templates do not throw.
+2. **`SystemThemeWatcher.Watch` overrides a pinned theme.** It makes a window follow
+   *Windows*, so watching every window silently dragged a pinned Light back to dark.
+   Only watch in Auto; `WpfHost.SetPreference` unwatches otherwise.
+3. **A `Slider` raises `ValueChanged` during XAML parsing.** `Minimum="7"` coerces
+   `Value` up from 0 before `InitializeComponent` has assigned the `x:Name` fields, so
+   the handler runs with null controls. Every slider handler null-checks its label.
+
+Icon names are `SymbolRegular` enum members and are **not** checked at build time — a
+bad one throws `XamlParseException` at runtime, only when that page is opened. Validate
+against the enum by reflection rather than by eye.
+
+### Verifying a UI change
+
+`dotnet build` proves nothing about whether a page renders. Build the screenshot
+harness pattern used for this work: a project that compiles the app's own `.cs` and
+`.xaml` with `StartupObject` pointed at a test entry point, opens a chosen page in a
+chosen theme, sets `Topmost` (Windows refuses foreground to a process the user has not
+interacted with), and captures the screen. Check both themes; the light/dark bug above
+was invisible until two screenshots came back identical.
 
 ## 8. Architecture notes that have already caused bugs
 

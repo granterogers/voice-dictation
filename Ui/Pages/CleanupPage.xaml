@@ -1,0 +1,45 @@
+<Page x:Class="VoiceDictation.Ui.Pages.CleanupPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="Cleanup">
+    <StackPanel Margin="32,16,32,32">
+        <TextBlock Style="{StaticResource PageTitle}" Text="Cleanup" />
+        <TextBlock Style="{StaticResource PageSubtitle}"
+                   Text="The instructions used to tidy your words before they are pasted. Changes save as you make them." />
+
+        <Border Style="{StaticResource CardBorder}">
+            <StackPanel>
+                <!-- A Grid, not a horizontal StackPanel: a StackPanel measures its
+                     children with infinite width, so the caption never wraps and is
+                     cut off at the card edge instead. -->
+                <Grid>
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <ui:SymbolIcon Grid.Column="0" Style="{StaticResource CardIcon}" Symbol="TextGrammarWand24" />
+                    <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                        <TextBlock Style="{StaticResource RowTitle}" Text="Cleanup instructions" />
+                        <TextBlock Style="{StaticResource RowCaption}"
+                                   Text="Punctuation, capitals and paragraph breaks are fixed from these instructions. The examples in them matter most." />
+                    </StackPanel>
+                </Grid>
+
+                <ui:TextBox x:Name="PromptBox" Margin="36,12,0,4" Height="300"
+                            AcceptsReturn="True" TextWrapping="Wrap"
+                            VerticalScrollBarVisibility="Auto"
+                            TextChanged="PromptChanged"
+                            AutomationProperties.Name="Cleanup instructions" />
+
+                <StackPanel Orientation="Horizontal" Margin="36,4,0,2">
+                    <ui:Button x:Name="ResetButton" Click="ResetClicked"
+                               Icon="{ui:SymbolIcon ArrowReset24}"
+                               Content="Put the original instructions back" />
+                    <TextBlock x:Name="ResetNote" Style="{StaticResource RowCaption}"
+                               VerticalAlignment="Center" Margin="12,0,0,0" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
+    </StackPanel>
+</Page>

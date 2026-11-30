@@ -1,0 +1,92 @@
+<Page x:Class="VoiceDictation.Ui.Pages.OverlayPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="Overlay">
+    <StackPanel Margin="32,16,32,32">
+        <TextBlock Style="{StaticResource PageTitle}" Text="Overlay" />
+        <TextBlock Style="{StaticResource PageSubtitle}"
+                   Text="The small window that shows your words while you speak. Changes save as you make them, and show on the real window straight away." />
+
+        <ui:CardControl Icon="{ui:SymbolIcon TextFont24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Size of the status line" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="The word Listening at the top of the window." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <StackPanel Orientation="Horizontal">
+                <Slider x:Name="TitleSize" Width="160" VerticalAlignment="Center"
+                        Minimum="7" Maximum="24" TickFrequency="0.5" IsSnapToTickEnabled="True"
+                        ValueChanged="TitleSizeChanged"
+                        AutomationProperties.Name="Size of the status line" />
+                <TextBlock x:Name="TitleSizeValue" Style="{StaticResource SliderValue}" />
+            </StackPanel>
+        </ui:CardControl>
+
+        <ui:CardControl Icon="{ui:SymbolIcon TextFont16}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Size of your words" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="The dictated text itself, below the status line." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <StackPanel Orientation="Horizontal">
+                <Slider x:Name="TextSize" Width="160" VerticalAlignment="Center"
+                        Minimum="7" Maximum="24" TickFrequency="0.5" IsSnapToTickEnabled="True"
+                        ValueChanged="TextSizeChanged"
+                        AutomationProperties.Name="Size of your words" />
+                <TextBlock x:Name="TextSizeValue" Style="{StaticResource SliderValue}" />
+            </StackPanel>
+        </ui:CardControl>
+
+        <ui:CardControl Icon="{ui:SymbolIcon Eye24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="How solid the window looks" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Lower values let what is behind the window show through." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <StackPanel Orientation="Horizontal">
+                <Slider x:Name="OpacitySlider" Width="160" VerticalAlignment="Center"
+                        Minimum="20" Maximum="100" TickFrequency="1" IsSnapToTickEnabled="True"
+                        ValueChanged="OpacityChanged"
+                        AutomationProperties.Name="How solid the window looks" />
+                <TextBlock x:Name="OpacityValue" Style="{StaticResource SliderValue}" />
+            </StackPanel>
+        </ui:CardControl>
+
+        <ui:CardControl Icon="{ui:SymbolIcon Color24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Colours" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Background, your words, and the status line. Choosing light or dark sets these for you." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <StackPanel Orientation="Horizontal">
+                <ui:Button x:Name="BgButton" Click="PickBackground" Content="Background"
+                           AutomationProperties.Name="Overlay background colour" />
+                <ui:Button x:Name="FgButton" Margin="8,0,0,0" Click="PickText" Content="Words"
+                           AutomationProperties.Name="Overlay text colour" />
+                <ui:Button x:Name="StatusButton" Margin="8,0,0,0" Click="PickStatus" Content="Status"
+                           AutomationProperties.Name="Overlay status colour" />
+            </StackPanel>
+        </ui:CardControl>
+
+        <ui:CardControl Icon="{ui:SymbolIcon EyeTracking24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Show the window now" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Opens it with sample text so you can see your changes. It closes when you leave this page." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ui:Button Click="TogglePreview" Icon="{ui:SymbolIcon Play24}" Content="Show"
+                       AutomationProperties.Name="Show the window now" />
+        </ui:CardControl>
+    </StackPanel>
+</Page>

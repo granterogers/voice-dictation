@@ -1,0 +1,44 @@
+<Page x:Class="VoiceDictation.Ui.Pages.AboutPage"
+      xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+      xmlns:ui="http://schemas.lepo.co/wpfui/2022/xaml"
+      Title="About">
+    <StackPanel Margin="32,16,32,32">
+        <TextBlock Style="{StaticResource PageTitle}" Text="About" />
+        <TextBlock Style="{StaticResource PageSubtitle}"
+                   Text="Which version you are running, and where to look when something goes wrong." />
+
+        <ui:CardControl Icon="{ui:SymbolIcon Mic24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Voice Dictation" />
+                    <TextBlock x:Name="VersionCaption" Style="{StaticResource RowCaption}" />
+                </StackPanel>
+            </ui:CardControl.Header>
+        </ui:CardControl>
+
+        <ui:CardControl Icon="{ui:SymbolIcon BookQuestionMark24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Getting started" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="How to start dictating, finish, and cancel." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ui:Button Click="OpenGuide" Content="Open the guide"
+                       AutomationProperties.Name="Getting started" />
+        </ui:CardControl>
+
+        <ui:CardControl Icon="{ui:SymbolIcon DocumentText24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Activity log" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="A record of each dictation, including what was heard. It stays on this PC." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ui:Button Click="OpenLog" Content="Open the log"
+                       AutomationProperties.Name="Activity log" />
+        </ui:CardControl>
+    </StackPanel>
+</Page>
