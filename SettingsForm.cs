@@ -291,9 +291,9 @@ sealed class SettingsForm : Form
 
         _lblModeHint = Hint(secMode.Content, "", 16, 50, Theme.Muted);
 
-        _btnInstall = FlatButton("Install speech models (~600 MB)", 220, false);
+        _btnInstall = FlatButton("Set up offline", 200, false);
         _btnInstall.Location = new Point(262, 13);
-        _btnInstall.Click += (_, _) => InstallSpeechModels();
+        _btnInstall.Click += (_, _) => InstallOfflineSupport();
         secMode.Content.Controls.Add(_btnInstall);
 
         RefreshModeHint();
@@ -799,28 +799,36 @@ sealed class SettingsForm : Form
         }
 
         bool speech = LocalWhisper.BothModelsInstalled;
-        var ep = LocalLlm.Discover(force: true);
+        var running = LocalLlm.Discover(force: true);
+        bool canHost = running is not null || LocalLlmHost.CanRunWithoutDownloading;
 
         string speechPart = speech
-            ? $"Speech models installed ({LocalWhisper.InstalledBytes / 1024 / 1024} MB)"
+            ? $"Speech installed ({LocalWhisper.InstalledBytes / 1024 / 1024} MB)"
             : "Speech models not installed";
-        string cleanupPart = ep is null
-            ? "no local AI — structure and spacing only"
-            : $"cleanup via {ep.ModelName}";
+
+        string cleanupPart =
+            running is not null ? $"cleanup via {running.ModelName}"
+            : LocalLlmHost.CanRunWithoutDownloading ? "cleanup ready (own server starts on demand)"
+            : "no local AI — structure and spacing only";
 
         _lblModeHint.Text = $"{speechPart}; {cleanupPart}.";
 
         if (_btnInstall is not null)
         {
-            _btnInstall.Visible = !speech;
+            // Only offer setup for what is actually missing.
+            bool needSomething = !speech || !canHost;
+            _btnInstall.Visible = needSomething;
             _btnInstall.Enabled = !_installing;
+            _btnInstall.Text = !speech && !canHost ? "Set up offline (~630 MB)"
+                             : !speech ? "Install speech models (~600 MB)"
+                             : "Install local AI (~24 MB)";
         }
     }
 
     // Downloads the speech models. They total roughly 600MB, which on a slow link is
     // a long wait, so progress is reported continuously rather than freezing the
     // button — and the work happens off the UI thread.
-    private async void InstallSpeechModels()
+    private async void InstallOfflineSupport()
     {
         if (_installing) return;
         _installing = true;
@@ -847,6 +855,23 @@ sealed class SettingsForm : Form
 
             bool ok = await Task.Run(() => LocalWhisper.EnsureInstalled(model, Report));
             if (!ok) { allOk = false; break; }
+        }
+
+        // A llama.cpp build is only fetched when the machine has none. If one is
+        // already present — usually another app's — it is reused rather than
+        // downloading the same bytes again.
+        if (allOk && !LocalLlmHost.CanRunWithoutDownloading && LocalLlm.Discover(force: true) is null)
+        {
+            void Say(string s)
+            {
+                try
+                {
+                    if (!_lblModeHint.IsDisposed)
+                        _lblModeHint.BeginInvoke(new Action(() => _lblModeHint.Text = s));
+                }
+                catch { }
+            }
+            await Task.Run(() => LocalLlmHost.EnsureServerInstalled(Say));
         }
 
         _installing = false;

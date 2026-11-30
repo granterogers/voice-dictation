@@ -1062,6 +1062,8 @@ sealed class TrayApp : ApplicationContext
         {
             HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ID);
             HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ESCAPE);
+            LocalLlmHost.Stop();
+            LocalWhisper.Unload();
             _trayIcon.Visible = false; Application.Exit();
         }));
         return m;
@@ -1524,10 +1526,16 @@ sealed class TrayApp : ApplicationContext
     // a deliberate degrade, not a failure: throwing would discard the dictation.
     private async Task<string> PolishLocally(string systemPrompt, string text)
     {
+        // Prefer a server that is already running — Global Autocorrect's, usually.
+        // Only start our own when there is none, since two copies of a multi-gigabyte
+        // model will not fit alongside each other on a laptop GPU.
         var endpoint = LocalLlm.Discover();
+        if (endpoint is null && LocalLlmHost.CanRunWithoutDownloading)
+            endpoint = await LocalLlmHost.EnsureRunning();
+
         if (endpoint is null)
         {
-            Log.Write("LOCAL-LLM", "no local model server found - formatter only");
+            Log.Write("LOCAL-LLM", "no local model server available - formatter only");
             return text;
         }
 
