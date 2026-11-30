@@ -1402,8 +1402,8 @@ sealed class TrayApp : ApplicationContext
         {
             PlaySound(_settings.SoundErrorPath);
             _overlay.SetStatus(health.LastFailureWasNetwork
-                ? "⚠ No connection — nothing pasted"
-                : "⚠ Service unavailable — nothing pasted");
+                ? "⚠ Offline — not pasted"
+                : "⚠ Service down — not pasted");
             await Task.Delay(2200); _overlay.HideOverlay(); return;
         }
 
@@ -1442,7 +1442,7 @@ sealed class TrayApp : ApplicationContext
                 Log.Write("PARTIAL-DISCARDED", JsonSerializer.Serialize(liveText));
 
             PlaySound(_settings.SoundErrorPath);
-            _overlay.SetStatus("\u26A0 Transcription failed \u2014 nothing pasted");
+            _overlay.SetStatus("\u26A0 Failed \u2014 not pasted");
             await Task.Delay(2200); _overlay.HideOverlay(); return;
         }
 

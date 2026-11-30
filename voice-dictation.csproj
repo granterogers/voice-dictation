@@ -29,6 +29,38 @@
     <None Remove="tests/**" />
   </ItemGroup>
 
+  <!--
+    Whisper.net.Runtime ships its native DLLs from the package's build\ folder as plain
+    content, not as RID-native assets under runtimes\<rid>\native\. PublishSingleFile
+    therefore ignores them: IncludeNativeLibrariesForSelfExtract only bundles assets the
+    SDK recognises as native, so the published app ended up with NO whisper natives at
+    all and every transcription failed with "Native Library not found in default paths".
+
+    It worked in every ordinary build, which is exactly why it went unnoticed - the
+    files are copied to the build output, just never to publish.
+
+    Copying them beside the exe AND under runtimes\win-x64 covers both places the
+    loader probes.
+  -->
+  <Target Name="PublishWhisperNatives" AfterTargets="ComputeFilesToPublish">
+    <ItemGroup>
+      <_WhisperNative Include="$(OutDir)runtimes\win-x64\*.dll" />
+
+      <ResolvedFileToPublish Include="@(_WhisperNative)">
+        <RelativePath>runtimes\win-x64\%(Filename)%(Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+
+      <ResolvedFileToPublish Include="@(_WhisperNative)">
+        <RelativePath>%(Filename)%(Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+    </ItemGroup>
+
+    <Error Condition="'@(_WhisperNative)' == ''"
+           Text="Whisper native libraries were not found in $(OutDir)runtimes\win-x64. The published app would fail every offline transcription." />
+  </Target>
+
   <Target Name="SetVersionFromGitTag" BeforeTargets="GetAssemblyVersion;GenerateAssemblyInfo">
     <!-- Tags pointing at HEAD, newest-version-first; falls back to the nearest reachable tag. -->
     <Exec Command="git tag --points-at HEAD --sort=-v:refname" ConsoleToMSBuild="true" StandardOutputImportance="low" ContinueOnError="true" WorkingDirectory="$(MSBuildProjectDirectory)">
