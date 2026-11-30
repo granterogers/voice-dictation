@@ -1623,8 +1623,29 @@ sealed class TrayApp : ApplicationContext
         //     input back unchanged. Faster and useless.
         //   - An assistant prefill does not continue here; llama-server restarts the
         //     turn, giving "HiHi Mark,".
-        Log.Write("LOCAL-LLM", $"using {endpoint.Source} on {endpoint.BaseAddress} model={endpoint.ModelName}");
-        var reply = await LocalLlm.Complete(endpoint, systemPrompt, text, 0.15, 4096);
+        // Budget the reply to roughly the size of the input. A cleanup is a lightly
+        // edited version of what it was given, so anything much longer is the model
+        // narrating — and generating those tokens is pure latency, since the
+        // plausibility check below throws the reply away anyway. One measured cycle
+        // spent 8.6s producing 1548 characters from an input of 78, all discarded.
+        int approxInputTokens = Math.Max(16, text.Length / 3);
+        int maxTokens = Math.Clamp((int)(approxInputTokens * 1.8) + 64, 96, 1200);
+
+        Log.Write("LOCAL-LLM", $"using {endpoint.Source} on {endpoint.BaseAddress} "
+            + $"model={endpoint.ModelName} max_tokens={maxTokens}");
+
+        var sw = System.Diagnostics.Stopwatch.StartNew();
+        string reply;
+        try
+        {
+            reply = await LocalLlm.Complete(endpoint, systemPrompt, text, 0.15, maxTokens);
+        }
+        catch (Exception ex)
+        {
+            Log.Write("LOCAL-LLM-FAILED", $"{ex.GetType().Name}: {ex.Message} - keeping raw transcript");
+            return text;
+        }
+        sw.Stop();
 
         // Verify rather than trust. If it narrated instead of answering, keep the raw
         // transcript: Whisper has already punctuated it and the formatter will give it
@@ -1633,10 +1654,11 @@ sealed class TrayApp : ApplicationContext
         if (!MessageFormatter.IsPlausibleCleanup(text, candidate))
         {
             Log.Write("LOCAL-LLM-REJECTED",
-                $"reply did not look like a cleanup ({candidate.Length} chars from {text.Length}) - keeping raw transcript");
+                $"{sw.ElapsedMilliseconds}ms, {candidate.Length} chars from {text.Length} - keeping raw transcript");
             return text;
         }
 
+        Log.Write("LOCAL-LLM-OK", $"{sw.ElapsedMilliseconds}ms");
         return candidate;
     }
 
