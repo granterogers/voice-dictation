@@ -207,7 +207,9 @@ sealed class SettingsForm : Form
     private readonly FlatSlider _sldVolume, _sldOpacity;
     private readonly Label _lblVolume, _lblOpacity;
     private readonly TextBox _txtPrompt;
-    private readonly Button _btnDark, _btnLight;
+    private readonly Button _btnDark, _btnLight, _btnCloud, _btnOffline;
+    private readonly Label _lblModeHint;
+    private bool _offlineMode;
     private bool _darkTheme;
 
     private Color _bgColor, _textColor, _statusColor;
@@ -229,6 +231,7 @@ sealed class SettingsForm : Form
         _statusColor = _s.StatusColor;
         _wavNames = GatherSounds();
         _darkTheme = _s.DarkTheme;
+        _offlineMode = _s.OfflineMode;
 
         Text = "Voice Dictation — Settings";
         FormBorderStyle = FormBorderStyle.None;
@@ -257,6 +260,7 @@ sealed class SettingsForm : Form
         _body.BringToFront();
 
         // Order: the things tuned often first, the set-once ones last.
+        var secMode = AddSection("Processing", 92);
         var secLook = AddSection("Appearance", 62);
         var secStop = AddSection("Finish Dictation", 86);
         var secSnd = AddSection("Sounds", 212);
@@ -269,6 +273,21 @@ sealed class SettingsForm : Form
         Hint(secStop.Content, "seconds with no words spoken", 86, 14);
         Hint(secStop.Content, "0 = never stop on its own; end it with a click or the hotkey.",
              16, 42, Theme.Muted);
+
+        // ---- Processing ----
+        Hint(secMode.Content, "Where", 16, 18);
+        _btnCloud = FlatButton("Cloud", 84, !_s.OfflineMode);
+        _btnCloud.Location = new Point(76, 14);
+        _btnCloud.Click += (_, _) => SetOfflineMode(false);
+        secMode.Content.Controls.Add(_btnCloud);
+
+        _btnOffline = FlatButton("Offline", 84, _s.OfflineMode);
+        _btnOffline.Location = new Point(166, 14);
+        _btnOffline.Click += (_, _) => SetOfflineMode(true);
+        secMode.Content.Controls.Add(_btnOffline);
+
+        _lblModeHint = Hint(secMode.Content, "", 16, 50, Theme.Muted);
+        RefreshModeHint();
 
         // ---- Appearance ----
         Hint(secLook.Content, "Theme", 16, 18);
@@ -742,6 +761,39 @@ sealed class SettingsForm : Form
     // at construction. Rather than walking the tree and guessing each one's role,
     // save what is on screen and rebuild the window — DialogResult.Retry tells
     // TrayApp to reopen it. The overlay adopts the matching palette at the same time.
+    // Cloud or Offline, chosen explicitly. There is deliberately no auto-detection:
+    // probing connectivity is unreliable, and a mode that changes under you is worse
+    // than one you set once.
+    private void SetOfflineMode(bool offline)
+    {
+        if (offline == _offlineMode) return;
+        _offlineMode = offline;
+
+        _btnCloud.BackColor = offline ? Theme.Field : Theme.Accent;
+        _btnCloud.ForeColor = offline ? Theme.Text : Color.White;
+        _btnOffline.BackColor = offline ? Theme.Accent : Theme.Field;
+        _btnOffline.ForeColor = offline ? Color.White : Theme.Text;
+
+        RefreshModeHint();
+    }
+
+    // Says what offline will actually do right now, rather than promising in general.
+    private void RefreshModeHint()
+    {
+        if (_lblModeHint is null) return;
+
+        if (!_offlineMode)
+        {
+            _lblModeHint.Text = "Groq Whisper + AI cleanup. Needs an internet connection.";
+            return;
+        }
+
+        var ep = LocalLlm.Discover(force: true);
+        _lblModeHint.Text = ep is null
+            ? "No local model found — structure and spacing only, no grammar pass."
+            : $"Using {ep.Source} — {ep.ModelName}";
+    }
+
     private void SetTheme(bool dark)
     {
         if (dark == _darkTheme) return;
@@ -806,6 +858,7 @@ sealed class SettingsForm : Form
         _s.StatusColorR = _statusColor.R; _s.StatusColorG = _statusColor.G; _s.StatusColorB = _statusColor.B;
 
         _s.DarkTheme = _darkTheme;
+        _s.OfflineMode = _offlineMode;
         _s.PolishPrompt = _txtPrompt.Text;
         _s.Save();
     }

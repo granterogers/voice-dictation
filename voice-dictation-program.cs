@@ -138,6 +138,9 @@ class AppSettings
 
     // Light/dark for every window, including the overlay.
     public bool DarkTheme { get; set; } = true;
+
+    // false = Groq cloud (default). true = local models only, nothing leaves the PC.
+    public bool OfflineMode { get; set; } = false;
     public string PolishPrompt { get; set; } =
         "You are a dictation cleanup assistant. Fix punctuation, capitalization, and sentence structure. Keep the user's tone and meaning exactly. Do NOT add, remove, or change any content beyond fixing grammar.\n\n" +
         "Format the result like a well-structured email or message:\n" +
@@ -1466,6 +1469,16 @@ sealed class TrayApp : ApplicationContext
         var systemPrompt = _settings.PolishPrompt.TrimEnd()
             + "\n\nREMINDER: Output ONLY the cleaned text. No explanations, no notes, no commentary. Stop immediately after the cleaned text.";
 
+        string result = _settings.OfflineMode
+            ? await PolishLocally(systemPrompt, text)
+            : await PolishInCloud(systemPrompt, text);
+
+        return MessageFormatter.StripTrailingCommentary(
+            result, stripped => Log.Write("STRIPPED-COMMENTARY", stripped));
+    }
+
+    private async Task<string> PolishInCloud(string systemPrompt, string text)
+    {
         var body = new
         {
             model = CHAT_MODEL,
@@ -1481,10 +1494,40 @@ sealed class TrayApp : ApplicationContext
             new StringContent(JsonSerializer.Serialize(body), Encoding.UTF8, "application/json"));
         r.EnsureSuccessStatusCode();
         using var doc = JsonDocument.Parse(await r.Content.ReadAsStringAsync());
-        var result = doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "";
+        return doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString() ?? "";
+    }
 
-        return MessageFormatter.StripTrailingCommentary(
-            result, stripped => Log.Write("STRIPPED-COMMENTARY", stripped));
+    // Offline cleanup. If no local model is reachable the deterministic formatter still
+    // runs on the raw transcript, so structure, capitalisation and spacing are applied
+    // either way — only the grammar pass is lost. Returning the text unchanged here is
+    // a deliberate degrade, not a failure: throwing would discard the dictation.
+    private async Task<string> PolishLocally(string systemPrompt, string text)
+    {
+        var endpoint = LocalLlm.Discover();
+        if (endpoint is null)
+        {
+            Log.Write("LOCAL-LLM", "no local model server found - formatter only");
+            return text;
+        }
+
+        if (!await LocalLlm.IsReady(endpoint))
+        {
+            Log.Write("LOCAL-LLM", $"found {endpoint.Source} pid {endpoint.Pid} but it is not answering - formatter only");
+            return text;
+        }
+
+        // Sent plain, with the same prompt as the cloud path. Measured against
+        // gemma-4-E4B on a local llama-server:
+        //   - The worked examples in PolishPrompt are load-bearing here. Without
+        //     them a 4B model narrates its reasoning ("Here's a thinking process…")
+        //     and buries the answer. With them it emits the cleaned text directly.
+        //   - A json_schema response_format returns in ~1s instead of ~6s, but the
+        //     grammar constraint leaves no room to work and the model echoes the
+        //     input back unchanged. Faster and useless.
+        //   - An assistant prefill does not continue here; llama-server restarts the
+        //     turn, giving "HiHi Mark,".
+        Log.Write("LOCAL-LLM", $"using {endpoint.Source} on {endpoint.BaseAddress} model={endpoint.ModelName}");
+        return await LocalLlm.Complete(endpoint, systemPrompt, text, 0.15, 4096);
     }
 
     private static string LoadApiKey()

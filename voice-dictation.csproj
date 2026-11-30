@@ -16,6 +16,8 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="NAudio" Version="2.2.1" />
+    <!-- Win32_Process.CommandLine, to discover a running local model server. -->
+    <PackageReference Include="System.Management" Version="8.0.0" />
   </ItemGroup>
 
   <!-- The SDK globs **/*.cs, which would otherwise pull the test sources into the app. -->
