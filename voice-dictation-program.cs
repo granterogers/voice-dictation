@@ -1271,6 +1271,7 @@ sealed class TrayApp : ApplicationContext
         var idle = new SpeechIdleTracker();
         var health = new PreviewHealth();
         bool offlineAbort = false;
+        long previewAudioBytes = 0;
         var started = DateTime.UtcNow;
 
         while (!rec.IsFinished)
@@ -1332,8 +1333,21 @@ sealed class TrayApp : ApplicationContext
             //   - no preview is already running
             //   - enough new audio has accumulated since the last preview was sent
             //   - total audio is at least ~0.5 s (8000 bytes) so Whisper has something to chew on
+            // Each preview re-transcribes the WHOLE clip, so firing once a second makes
+            // the audio sent grow with the square of the dictation length: a 37s
+            // dictation billed about 700 audio-seconds against Groq's quota, roughly
+            // twenty times the audio actually spoken, and started tripping 429s.
+            //
+            // Backing the interval off as the clip grows keeps it responsive at the
+            // start — when there is least to re-send — and sparse later, when each
+            // preview is expensive and matters least. The word signal that drives
+            // auto-stop only needs refreshing every few seconds.
+            double elapsedSec = (DateTime.UtcNow - started).TotalSeconds;
+            double intervalSec = Math.Clamp(elapsedSec / 10.0, 1.0, 8.0);
+            int requiredNewBytes = (int)(AudioRecorder.SAMPLE_RATE * 2 * intervalSec);
+
             if (!previewInFlight
-                && rec.BytesSinceLastChunk >= LIVE_PREVIEW_MIN_NEW_BYTES
+                && rec.BytesSinceLastChunk >= requiredNewBytes
                 && rec.TotalBytesWritten >= 8000)
             {
                 previewInFlight = true;
@@ -1346,6 +1360,7 @@ sealed class TrayApp : ApplicationContext
                 {
                     try
                     {
+                        Interlocked.Add(ref previewAudioBytes, wavSnapshot.Length);
                         var t = await Transcribe(wavSnapshot, preview: true);
                         health.Success();
                         if (!string.IsNullOrWhiteSpace(t))
@@ -1441,6 +1456,9 @@ sealed class TrayApp : ApplicationContext
         _overlay.SetText(PreviewText(raw));
         _overlay.SetStatus("\u2728 Cleaning up before pasting...");
 
+        Log.Write("PREVIEW-COST",
+            $"{previewAudioBytes / (AudioRecorder.SAMPLE_RATE * 2):0} audio-seconds sent for "
+            + $"{finalWav.Length / (AudioRecorder.SAMPLE_RATE * 2):0}s of speech");
         Log.Write("RAW", JsonSerializer.Serialize(raw));
 
         string polished = "";
