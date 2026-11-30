@@ -23,6 +23,44 @@ internal static class MessageFormatter
         "sincerely", "cheers", "talk soon", "take care", "regards"
     };
 
+    // Sanity-check a cleanup model's reply against what it was given.
+    //
+    // Small local models narrate instead of answering — "The user wants me to…",
+    // "Plan: 1. Identify greeting…" — and no amount of prompting reliably stops it.
+    // Delimiters, JSON schemas and prefix-stripping were all tried and all failed:
+    // the model ignores markers, a grammar constraint makes it echo the input back
+    // unchanged, and prefix lists cannot catch arbitrary prose without risking real
+    // dictation.
+    //
+    // So rather than trying to control the reply, check it. A cleanup is a lightly
+    // edited version of the input: similar length, nearly the same words. Anything
+    // else is discarded and the caller keeps the raw transcript, which Whisper has
+    // already punctuated and which the formatter will structure anyway.
+    internal static bool IsPlausibleCleanup(string original, string reply)
+    {
+        if (string.IsNullOrWhiteSpace(reply)) return false;
+        if (string.IsNullOrWhiteSpace(original)) return true;
+
+        var originalWords = ContentWords(original);
+        var replyWords = ContentWords(reply);
+        if (originalWords.Count == 0) return true;
+        if (replyWords.Count == 0) return false;
+
+        // Cleanup adjusts wording; it does not materially change the amount of text.
+        double ratio = replyWords.Count / (double)originalWords.Count;
+        if (ratio < 0.6 || ratio > 1.5) return false;
+
+        // ...and it keeps what was actually said.
+        var replySet = new HashSet<string>(replyWords, StringComparer.OrdinalIgnoreCase);
+        int kept = originalWords.Count(w => replySet.Contains(w));
+        return kept / (double)originalWords.Count >= 0.7;
+    }
+
+    private static List<string> ContentWords(string text) =>
+        Regex.Matches(text ?? "", @"[A-Za-z0-9']+")
+             .Select(m => m.Value.ToLowerInvariant())
+             .ToList();
+
     // Phrases that only ever appear as the model talking ABOUT its edit. Deliberately
     // conservative: a stray "Note:" surviving is cosmetic, whereas deleting a sentence
     // the user actually dictated is data loss.

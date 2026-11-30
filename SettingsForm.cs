@@ -5,6 +5,7 @@ using System.Drawing.Drawing2D;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 using NAudio.Wave;
 
@@ -209,6 +210,8 @@ sealed class SettingsForm : Form
     private readonly TextBox _txtPrompt;
     private readonly Button _btnDark, _btnLight, _btnCloud, _btnOffline;
     private readonly Label _lblModeHint;
+    private readonly Button _btnInstall;
+    private bool _installing;
     private bool _offlineMode;
     private bool _darkTheme;
 
@@ -260,7 +263,7 @@ sealed class SettingsForm : Form
         _body.BringToFront();
 
         // Order: the things tuned often first, the set-once ones last.
-        var secMode = AddSection("Processing", 92);
+        var secMode = AddSection("Processing", 96);
         var secLook = AddSection("Appearance", 62);
         var secStop = AddSection("Finish Dictation", 86);
         var secSnd = AddSection("Sounds", 212);
@@ -287,6 +290,12 @@ sealed class SettingsForm : Form
         secMode.Content.Controls.Add(_btnOffline);
 
         _lblModeHint = Hint(secMode.Content, "", 16, 50, Theme.Muted);
+
+        _btnInstall = FlatButton("Install speech models (~600 MB)", 220, false);
+        _btnInstall.Location = new Point(262, 13);
+        _btnInstall.Click += (_, _) => InstallSpeechModels();
+        secMode.Content.Controls.Add(_btnInstall);
+
         RefreshModeHint();
 
         // ---- Appearance ----
@@ -785,13 +794,66 @@ sealed class SettingsForm : Form
         if (!_offlineMode)
         {
             _lblModeHint.Text = "Groq Whisper + AI cleanup. Needs an internet connection.";
+            if (_btnInstall is not null) _btnInstall.Visible = false;
             return;
         }
 
+        bool speech = LocalWhisper.BothModelsInstalled;
         var ep = LocalLlm.Discover(force: true);
-        _lblModeHint.Text = ep is null
-            ? "No local model found — structure and spacing only, no grammar pass."
-            : $"Using {ep.Source} — {ep.ModelName}";
+
+        string speechPart = speech
+            ? $"Speech models installed ({LocalWhisper.InstalledBytes / 1024 / 1024} MB)"
+            : "Speech models not installed";
+        string cleanupPart = ep is null
+            ? "no local AI — structure and spacing only"
+            : $"cleanup via {ep.ModelName}";
+
+        _lblModeHint.Text = $"{speechPart}; {cleanupPart}.";
+
+        if (_btnInstall is not null)
+        {
+            _btnInstall.Visible = !speech;
+            _btnInstall.Enabled = !_installing;
+        }
+    }
+
+    // Downloads the speech models. They total roughly 600MB, which on a slow link is
+    // a long wait, so progress is reported continuously rather than freezing the
+    // button — and the work happens off the UI thread.
+    private async void InstallSpeechModels()
+    {
+        if (_installing) return;
+        _installing = true;
+        _btnInstall.Enabled = false;
+
+        var models = new[] { LocalWhisper.PreviewModel, LocalWhisper.FinalModel };
+        bool allOk = true;
+
+        foreach (var model in models)
+        {
+            if (LocalWhisper.IsInstalled(model)) continue;
+
+            void Report(long done, long _)
+            {
+                var mb = done / 1024 / 1024;
+                try
+                {
+                    if (!_lblModeHint.IsDisposed)
+                        _lblModeHint.BeginInvoke(new Action(() =>
+                            _lblModeHint.Text = $"Downloading {model} speech model… {mb} MB"));
+                }
+                catch { }
+            }
+
+            bool ok = await Task.Run(() => LocalWhisper.EnsureInstalled(model, Report));
+            if (!ok) { allOk = false; break; }
+        }
+
+        _installing = false;
+        if (!allOk)
+            _lblModeHint.Text = "Download failed — see voice-dictation.log. Offline speech unavailable.";
+        else
+            RefreshModeHint();
     }
 
     private void SetTheme(bool dark)

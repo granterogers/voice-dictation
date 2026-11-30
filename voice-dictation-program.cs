@@ -1294,7 +1294,7 @@ sealed class TrayApp : ApplicationContext
                 {
                     try
                     {
-                        var t = await Transcribe(wavSnapshot);
+                        var t = await Transcribe(wavSnapshot, preview: true);
                         health.Success();
                         if (!string.IsNullOrWhiteSpace(t))
                         {
@@ -1451,7 +1451,28 @@ sealed class TrayApp : ApplicationContext
         catch { return raw; }
     }
 
-    private async Task<string> Transcribe(byte[] wav)
+    // preview: the live in-progress pass, which re-transcribes the whole clip roughly
+    // once a second and so needs the fast model. The final pass runs once and uses the
+    // accurate one.
+    private async Task<string> Transcribe(byte[] wav, bool preview = false)
+    {
+        if (_settings.OfflineMode)
+        {
+            var model = preview ? LocalWhisper.PreviewModel : LocalWhisper.FinalModel;
+            var local = await LocalWhisper.Transcribe(model, wav);
+            if (local is not null) return local;
+
+            // No model installed. Throwing rather than silently returning nothing keeps
+            // this on the same path as any other transcription failure, so the user is
+            // told instead of being left with an empty overlay.
+            throw new InvalidOperationException(
+                $"Offline mode is on but the {model} speech model is not installed.");
+        }
+
+        return await TranscribeInCloud(wav);
+    }
+
+    private async Task<string> TranscribeInCloud(byte[] wav)
     {
         using var c = new MultipartFormDataContent();
         c.Add(new StringContent(WHISPER_MODEL), "model");
@@ -1527,7 +1548,20 @@ sealed class TrayApp : ApplicationContext
         //   - An assistant prefill does not continue here; llama-server restarts the
         //     turn, giving "HiHi Mark,".
         Log.Write("LOCAL-LLM", $"using {endpoint.Source} on {endpoint.BaseAddress} model={endpoint.ModelName}");
-        return await LocalLlm.Complete(endpoint, systemPrompt, text, 0.15, 4096);
+        var reply = await LocalLlm.Complete(endpoint, systemPrompt, text, 0.15, 4096);
+
+        // Verify rather than trust. If it narrated instead of answering, keep the raw
+        // transcript: Whisper has already punctuated it and the formatter will give it
+        // structure, so rejecting a bad reply costs almost nothing.
+        var candidate = MessageFormatter.StripTrailingCommentary(reply);
+        if (!MessageFormatter.IsPlausibleCleanup(text, candidate))
+        {
+            Log.Write("LOCAL-LLM-REJECTED",
+                $"reply did not look like a cleanup ({candidate.Length} chars from {text.Length}) - keeping raw transcript");
+            return text;
+        }
+
+        return candidate;
     }
 
     private static string LoadApiKey()

@@ -18,6 +18,9 @@
     <PackageReference Include="NAudio" Version="2.2.1" />
     <!-- Win32_Process.CommandLine, to discover a running local model server. -->
     <PackageReference Include="System.Management" Version="8.0.0" />
+    <!-- whisper.cpp in-process, for offline transcription. -->
+    <PackageReference Include="Whisper.net" Version="1.9.1" />
+    <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
   </ItemGroup>
 
   <!-- The SDK globs **/*.cs, which would otherwise pull the test sources into the app. -->
