@@ -409,7 +409,7 @@ sealed class OverlayForm : Form
         ApplyColors(s);
 
         _topmostTimer = new System.Windows.Forms.Timer { Interval = 200 };
-        _topmostTimer.Tick += (_, _) => AssertTopmost();
+        _topmostTimer.Tick += (_, _) => { AssertTopmost(); VerifyNotCovered(); };
 
         _animTimer = new System.Windows.Forms.Timer { Interval = 15 };   // ~60fps
         _animTimer.Tick += (_, _) => StepAnimation();
@@ -423,8 +423,13 @@ sealed class OverlayForm : Form
                 EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND,
                 IntPtr.Zero, _foregroundProc, 0, 0,
                 WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+
+            // The return was never checked before: a failed hook is silent, and would
+            // leave z-order relying entirely on the 200ms poll.
+            Log.Write("FOREGROUND HOOK",
+                _winEventHook == IntPtr.Zero ? "FAILED to install" : "installed");
         }
-        catch { }
+        catch (Exception ex) { Log.Write("FOREGROUND HOOK", "threw: " + ex.Message); }
     }
 
     // ------------------------------------------------------------------ interop
@@ -438,6 +443,23 @@ sealed class OverlayForm : Form
 
     [DllImport("user32.dll")]
     private static extern IntPtr GetForegroundWindow();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct POINT { public int X; public int Y; }
+
+    [DllImport("user32.dll")] private static extern IntPtr WindowFromPoint(POINT p);
+    [DllImport("user32.dll")] private static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);
+    [DllImport("user32.dll", SetLastError = true)] private static extern int GetWindowLong(IntPtr hwnd, int index);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr hwnd, StringBuilder buf, int max);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder buf, int max);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+
+    private const uint GA_ROOT = 2;
+    private const int GWL_EXSTYLE = -20;
+    private const int WS_EX_TOPMOST = 0x00000008;
+    private static readonly IntPtr HWND_NOTOPMOST = new IntPtr(-2);
+
+    private string _lastCoveredBy;
 
     private delegate void WinEventProc(IntPtr hook, uint ev, IntPtr hwnd,
         int idObject, int idChild, uint thread, uint time);
@@ -484,6 +506,62 @@ sealed class OverlayForm : Form
                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
         catch { }
+    }
+
+    // Being in the topmost band is not the same as being visible: among topmost
+    // windows the most recently positioned one wins, so another always-on-top window
+    // can still sit over us. Hit-test our own centre to find out what is actually in
+    // front, log it, and force to the very front of the band.
+    //
+    // The demote-then-promote is what moves us to the TOP of the topmost band —
+    // re-applying HWND_TOPMOST to a window that is already topmost is a no-op.
+    // It only runs when we are genuinely covered, so it costs nothing normally.
+    private void VerifyNotCovered()
+    {
+        if (!Visible || !IsHandleCreated || _anim != Anim.Idle) return;
+
+        try
+        {
+            var centre = new POINT { X = Left + Width / 2, Y = Top + Height / 2 };
+            var hit = WindowFromPoint(centre);
+            var root = hit == IntPtr.Zero ? IntPtr.Zero : GetAncestor(hit, GA_ROOT);
+            if (root == Handle) { _lastCoveredBy = null; return; }
+
+            bool stillTopmost = (GetWindowLong(Handle, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+
+            SetWindowPos(Handle, HWND_NOTOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(Handle, HWND_TOPMOST, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+
+            var desc = Describe(root) + (stillTopmost ? "" : "  [we had LOST WS_EX_TOPMOST]");
+            if (desc != _lastCoveredBy)
+            {
+                _lastCoveredBy = desc;
+                Log.Write("OVERLAY COVERED", desc);
+            }
+        }
+        catch { }
+    }
+
+    private static string Describe(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return "(nothing)";
+        var cls = new StringBuilder(256);
+        GetClassName(hwnd, cls, cls.Capacity);
+        var txt = new StringBuilder(256);
+        GetWindowText(hwnd, txt, txt.Capacity);
+
+        string proc = "?";
+        try
+        {
+            GetWindowThreadProcessId(hwnd, out uint pid);
+            proc = System.Diagnostics.Process.GetProcessById((int)pid).ProcessName;
+        }
+        catch { }
+
+        bool theirTopmost = (GetWindowLong(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+        return $"{proc} | class={cls} | title=\"{txt}\" | topmost={theirTopmost}";
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e)
