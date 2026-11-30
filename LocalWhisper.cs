@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Linq;
+using System.Net.Http.Headers;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using Whisper.net;
@@ -64,38 +66,92 @@ internal static class LocalWhisper
         var dest = PathFor(type);
         var partial = dest + ".part";
 
-        try
+        // Resumable, because these are large files and a dropped connection part-way
+        // through a 1.6GB download must not throw away what already arrived. The .part
+        // file is kept between attempts and the transfer continues from its length via
+        // an HTTP Range request; the host returns 206 for these.
+        for (int attempt = 1; attempt <= MaxDownloadAttempts; attempt++)
         {
-            Log.Write("WHISPER-MODEL", $"downloading {type}");
-            using (var src = await WhisperGgmlDownloader.Default
-                       .GetGgmlModelAsync(type, cancellationToken: ct).ConfigureAwait(false))
-            using (var dst = File.Create(partial))
+            long have = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+            try
             {
-                var buffer = new byte[1 << 20];
-                long total = 0;
-                int read;
-                while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
+                using var req = new HttpRequestMessage(HttpMethod.Get, UrlFor(type));
+                if (have > 0) req.Headers.Range = new RangeHeaderValue(have, null);
+
+                using var resp = await http.SendAsync(
+                    req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+
+                // A server that ignores Range restarts the file, so the local copy has
+                // to go too or the two halves would be spliced into a corrupt model.
+                if (have > 0 && resp.StatusCode != System.Net.HttpStatusCode.PartialContent)
                 {
-                    await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
-                    total += read;
-                    onProgress?.Invoke(total, 0);   // length is not known up front
+                    Log.Write("WHISPER-MODEL", "server ignored Range - restarting");
+                    try { File.Delete(partial); } catch { }
+                    have = 0;
                 }
+                resp.EnsureSuccessStatusCode();
+
+                long total = (resp.Content.Headers.ContentLength ?? 0) + have;
+
+                using (var src = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false))
+                using (var dst = new FileStream(partial, have > 0 ? FileMode.Append : FileMode.Create,
+                                                FileAccess.Write, FileShare.None))
+                {
+                    var buffer = new byte[1 << 20];
+                    long done = have;
+                    int read;
+                    while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+                    {
+                        await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                        done += read;
+                        onProgress?.Invoke(done, total);
+                    }
+                }
+
+                if (File.Exists(dest)) File.Delete(dest);
+                File.Move(partial, dest);
+                Log.Write("WHISPER-MODEL", $"{type} installed, {new FileInfo(dest).Length / 1024 / 1024}MB");
+                return true;
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { return false; }
+            catch (Exception ex)
+            {
+                long now = File.Exists(partial) ? new FileInfo(partial).Length : 0;
+                Log.Write("WHISPER-MODEL",
+                    $"attempt {attempt}/{MaxDownloadAttempts} for {type} stopped at {now / 1024 / 1024}MB: "
+                    + $"{ex.GetType().Name}: {ex.Message}");
 
-            // Only becomes the real file once complete, so an interrupted download can
-            // never be mistaken for an installed model.
-            if (File.Exists(dest)) File.Delete(dest);
-            File.Move(partial, dest);
-
-            Log.Write("WHISPER-MODEL", $"{type} installed, {new FileInfo(dest).Length / 1024 / 1024}MB");
-            return true;
+                // Keep the .part: the next attempt continues from it rather than
+                // starting the whole download again.
+                if (attempt == MaxDownloadAttempts) return false;
+                try { await Task.Delay(TimeSpan.FromSeconds(3 * attempt), ct).ConfigureAwait(false); }
+                catch { return false; }
+            }
         }
-        catch (Exception ex)
+        return false;
+    }
+
+    private const int MaxDownloadAttempts = 8;
+
+    // Whisper.net's downloader has no resume, so the model is fetched directly from
+    // the same repository it would use.
+    private static string UrlFor(GgmlType type)
+    {
+        var name = type switch
         {
-            Log.Write("WHISPER-MODEL", $"download failed for {type}: {ex.GetType().Name}: {ex.Message}");
-            try { if (File.Exists(partial)) File.Delete(partial); } catch { }
-            return false;
-        }
+            GgmlType.LargeV3Turbo => "large-v3-turbo",
+            GgmlType.SmallEn => "small.en",
+            GgmlType.Small => "small",
+            GgmlType.Base => "base",
+            GgmlType.BaseEn => "base.en",
+            GgmlType.Tiny => "tiny",
+            GgmlType.TinyEn => "tiny.en",
+            GgmlType.Medium => "medium",
+            GgmlType.MediumEn => "medium.en",
+            _ => "base",
+        };
+        return $"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-{name}.bin";
     }
 
     /// <summary>Transcribes a 16 kHz mono WAV. Returns null if the model is unavailable.</summary>
