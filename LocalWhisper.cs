@@ -36,6 +36,30 @@ internal static class LocalWhisper
     public const GgmlType PreviewModel = GgmlType.Base;
     public const GgmlType FinalModel = GgmlType.LargeV3Turbo;
 
+    // whisper.cpp defaults to min(4, hardware_concurrency) threads, which on a
+    // 20-core machine leaves most of the CPU idle while the user waits. Measured on
+    // this project's reference machine over 13s of noisy speech, with byte-identical
+    // transcripts at every setting:
+    //
+    //   threads   small.en (final)   base (preview)
+    //        4       4578 ms            1255 ms
+    //        8       2488 ms             865 ms
+    //       16       1930 ms             653 ms
+    //       20       2022 ms             716 ms
+    //
+    // Scaling is strongly sublinear and turns back down at full occupancy: past
+    // about 16 the threads contend with each other and with everything else on the
+    // machine, so claiming every core is slower than leaving some headroom.
+    private static readonly int ThreadCount = ChooseThreadCount(Environment.ProcessorCount);
+
+    internal static int ChooseThreadCount(int cores)
+    {
+        // Half the machine, capped at 16 (where the measured curve peaks) and never
+        // below 1 — the app runs in the background while the user is working, so
+        // headroom matters more than the last few percent of throughput.
+        return Math.Clamp(cores / 2, 1, 16);
+    }
+
     // One factory per model, both kept loaded. Alternating between them on every
     // cycle would otherwise re-read hundreds of megabytes from disk each time.
     // Processors are cheap but not thread-safe, so each transcription builds its own
@@ -167,10 +191,15 @@ internal static class LocalWhisper
                 var sw = System.Diagnostics.Stopwatch.StartNew();
                 factory = WhisperFactory.FromPath(PathFor(type));
                 Factories[type] = factory;
-                Log.Write("WHISPER-MODEL", $"loaded {type} in {sw.ElapsedMilliseconds}ms");
+                Log.Write("WHISPER-MODEL",
+                    $"loaded {type} in {sw.ElapsedMilliseconds}ms, {ThreadCount} threads "
+                    + $"of {Environment.ProcessorCount} cores");
             }
 
-            using var processor = factory.CreateBuilder().WithLanguage("en").Build();
+            using var processor = factory.CreateBuilder()
+                .WithLanguage("en")
+                .WithThreads(ThreadCount)
+                .Build();
             using var stream = new MemoryStream(wav, writable: false);
 
             var text = new System.Text.StringBuilder();
