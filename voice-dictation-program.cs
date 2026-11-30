@@ -1214,6 +1214,8 @@ sealed class TrayApp : ApplicationContext
         bool previewInFlight = false;
 
         var idle = new SpeechIdleTracker();
+        var health = new PreviewHealth();
+        bool offlineAbort = false;
         var started = DateTime.UtcNow;
 
         while (!rec.IsFinished)
@@ -1226,6 +1228,18 @@ sealed class TrayApp : ApplicationContext
             {
                 Log.Write("IDLE TIMEOUT", $"no speech within {MANUAL_IDLE_TIMEOUT_SEC}s");
                 _cancelRequested = true;
+                rec.StopNow();
+            }
+
+            // Unreachable service: there is no word signal to stop on, the energy
+            // fallback is defeated by ambient noise, and the audio cannot be
+            // transcribed anyway — so the recording would otherwise run to the 300s
+            // cap producing nothing. Stop immediately and say why.
+            if (health.LooksUnreachable() && !_cancelRequested)
+            {
+                Log.Write(health.LastFailureWasNetwork ? "OFFLINE" : "SERVICE-UNAVAILABLE",
+                    $"{health.ConsecutiveFailures} preview attempts failed, none succeeded - stopping");
+                offlineAbort = true;
                 rec.StopNow();
             }
 
@@ -1278,6 +1292,7 @@ sealed class TrayApp : ApplicationContext
                     try
                     {
                         var t = await Transcribe(wavSnapshot);
+                        health.Success();
                         if (!string.IsNullOrWhiteSpace(t))
                         {
                             // Keep liveText RAW — it is the fallback if the final
@@ -1288,7 +1303,16 @@ sealed class TrayApp : ApplicationContext
                             _overlay.SetStatus("\U0001F3A4 Listening...");
                         }
                     }
-                    catch { /* silent — final transcription will cover it */ }
+                    catch (Exception ex)
+                    {
+                        // Previously silent. A run of these is the only early warning
+                        // that the service is unreachable, which the loop below acts on.
+                        health.Failure(IsNetworkFailure(ex));
+                        if (health.ConsecutiveFailures <= 3)
+                            Log.Write("PREVIEW-FAILED",
+                                $"#{health.ConsecutiveFailures} {(IsNetworkFailure(ex) ? "network" : "service")} "
+                                + $"{ex.GetType().Name}: {ex.Message}");
+                    }
                     finally { previewInFlight = false; }
                 });
             }
@@ -1303,6 +1327,15 @@ sealed class TrayApp : ApplicationContext
         }
 
         rec.WaitUntilDone();
+
+        if (offlineAbort)
+        {
+            PlaySound(_settings.SoundErrorPath);
+            _overlay.SetStatus(health.LastFailureWasNetwork
+                ? "⚠ No connection — nothing pasted"
+                : "⚠ Service unavailable — nothing pasted");
+            await Task.Delay(2200); _overlay.HideOverlay(); return;
+        }
 
         var finalWav = rec.GetFinalWav();
 
@@ -1329,25 +1362,25 @@ sealed class TrayApp : ApplicationContext
         try { raw = await Transcribe(finalWav); }
         catch (Exception ex)
         {
-            // The live preview is a snapshot taken mid-recording, so it is missing
-            // everything said after it. Falling back to it silently looks exactly like
-            // "it cut off the end" — which is why this is logged loudly.
+            // Do NOT fall back to the live preview. It is a snapshot taken partway
+            // through, so it is missing everything said after it — pasting it is
+            // indistinguishable from a successful dictation that quietly lost its
+            // ending, and the user has no way to tell. Paste nothing and say so; the
+            // partial text goes to the log, so it is recoverable if it mattered.
             Log.Write("TRANSCRIBE-FAILED", $"{ex.GetType().Name}: {ex.Message}");
-            Log.Write("FALLBACK", $"using live preview, {liveText.Length} chars - TAIL WILL BE MISSING");
-            raw = liveText;
+            if (!string.IsNullOrWhiteSpace(liveText))
+                Log.Write("PARTIAL-DISCARDED", JsonSerializer.Serialize(liveText));
+
+            PlaySound(_settings.SoundErrorPath);
+            _overlay.SetStatus("\u26A0 Transcription failed \u2014 nothing pasted");
+            await Task.Delay(2200); _overlay.HideOverlay(); return;
         }
 
         if (string.IsNullOrWhiteSpace(raw))
         {
-            // Fall back to whatever the live preview had
-            if (!string.IsNullOrWhiteSpace(liveText))
-                raw = liveText;
-            else
-            {
-                PlaySound(_settings.SoundErrorPath);
-                _overlay.SetStatus("\u274C No text returned");
-                await Task.Delay(1500); _overlay.HideOverlay(); return;
-            }
+            PlaySound(_settings.SoundErrorPath);
+            _overlay.SetStatus("\u274C No text returned");
+            await Task.Delay(1500); _overlay.HideOverlay(); return;
         }
 
         _overlay.SetText(PreviewText(raw));
@@ -1399,6 +1432,15 @@ sealed class TrayApp : ApplicationContext
     // builds rather than one dense run-on line. Display only — never mutates liveText,
     // which has to stay raw for the fallback path. Falls back to the unformatted text if
     // the formatter trips on a partial sentence.
+    // A genuine connectivity failure has no HTTP status: the request never got an
+    // answer. HttpRequestException.StatusCode being set means the service DID reply
+    // and refused — a dead model, a bad key, a rate limit — which needs different
+    // wording and a different fix.
+    private static bool IsNetworkFailure(Exception ex) =>
+        ex is TaskCanceledException
+        || ex is OperationCanceledException
+        || (ex is HttpRequestException http && http.StatusCode is null);
+
     private static string PreviewText(string raw)
     {
         if (string.IsNullOrWhiteSpace(raw)) return raw ?? "";
