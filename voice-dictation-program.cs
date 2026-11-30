@@ -194,14 +194,42 @@ class AppSettings
     private static string SettingsPath => Path.Combine(AppContext.BaseDirectory, "settings.json");
     private static string SettingsPathAlt => Path.Combine(Directory.GetCurrentDirectory(), "settings.json");
 
+    // Settings must survive an abrupt exit. A half-written file used to parse as
+    // nothing and silently reset EVERY preference back to defaults — including
+    // Cloud/Offline — with no trace that it had happened.
     public static AppSettings Load()
     {
         foreach (var p in new[] { SettingsPath, SettingsPathAlt })
         {
-            if (File.Exists(p))
+            if (!File.Exists(p)) continue;
+            try
             {
-                try { return JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(p)) ?? new(); }
-                catch { }
+                var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(p));
+                if (loaded is not null) return loaded;
+            }
+            catch (Exception ex)
+            {
+                // Loud, and keep the damaged file: losing every preference quietly is
+                // far worse than the parse failure itself.
+                Log.Write("SETTINGS-CORRUPT", $"{Path.GetFileName(p)}: {ex.GetType().Name}: {ex.Message}");
+                try { File.Copy(p, p + ".corrupt", overwrite: true); } catch { }
+
+                // The last known-good copy is written alongside every save.
+                var backup = p + ".bak";
+                if (File.Exists(backup))
+                {
+                    try
+                    {
+                        var restored = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(backup));
+                        if (restored is not null)
+                        {
+                            Log.Write("SETTINGS-RESTORED", "recovered from .bak");
+                            return restored;
+                        }
+                    }
+                    catch { }
+                }
+                Log.Write("SETTINGS", "falling back to defaults - previous preferences lost");
             }
         }
         return new();
@@ -212,10 +240,32 @@ class AppSettings
         try
         {
             var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            try { File.WriteAllText(SettingsPath, json); }
-            catch { File.WriteAllText(SettingsPathAlt, json); }
+            try { WriteAtomic(SettingsPath, json); }
+            catch { WriteAtomic(SettingsPathAlt, json); }
         }
-        catch { }
+        catch (Exception ex) { Log.Write("SETTINGS-SAVE-FAILED", ex.GetType().Name + ": " + ex.Message); }
+    }
+
+    // Write to a temporary file and swap it in, so the real file is never partially
+    // written. File.Replace is atomic on NTFS and keeps the previous contents as the
+    // .bak that Load() falls back to.
+    private static void WriteAtomic(string path, string contents)
+    {
+        var tmp = path + ".tmp";
+        var bak = path + ".bak";
+
+        File.WriteAllText(tmp, contents);
+
+        if (File.Exists(path))
+        {
+            // Replace needs the destination to exist; it moves the old file to bak.
+            File.Replace(tmp, path, bak, ignoreMetadataErrors: true);
+        }
+        else
+        {
+            File.Move(tmp, path);
+            try { File.Copy(path, bak, overwrite: true); } catch { }
+        }
     }
 }
 
