@@ -1460,7 +1460,7 @@ sealed class TrayApp : ApplicationContext
     {
         if (_settings.OfflineMode)
         {
-            var model = preview ? LocalWhisper.PreviewModel : LocalWhisper.FinalModel;
+            var model = preview ? LocalWhisper.PreviewModel : LocalWhisper.BestAvailableFinal();
             var local = await LocalWhisper.Transcribe(model, wav);
             if (local is not null) return local;
 

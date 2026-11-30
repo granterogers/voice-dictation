@@ -798,12 +798,12 @@ sealed class SettingsForm : Form
             return;
         }
 
-        bool speech = LocalWhisper.BothModelsInstalled;
+        bool speech = LocalWhisper.CanTranscribe;
         var running = LocalLlm.Discover(force: true);
         bool canHost = running is not null || LocalLlmHost.CanRunWithoutDownloading;
 
         string speechPart = speech
-            ? $"Speech installed ({LocalWhisper.InstalledBytes / 1024 / 1024} MB)"
+            ? $"Speech: {LocalWhisper.BestAvailableFinal()}"
             : "Speech models not installed";
 
         string cleanupPart =
@@ -819,8 +819,8 @@ sealed class SettingsForm : Form
             bool needSomething = !speech || !canHost;
             _btnInstall.Visible = needSomething;
             _btnInstall.Enabled = !_installing;
-            _btnInstall.Text = !speech && !canHost ? "Set up offline (~630 MB)"
-                             : !speech ? "Install speech models (~600 MB)"
+            _btnInstall.Text = !speech && !canHost ? "Set up offline (~1.8 GB)"
+                             : !speech ? "Install speech models (~1.8 GB)"
                              : "Install local AI (~24 MB)";
         }
     }

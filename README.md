@@ -60,16 +60,16 @@ mode that changes under you is worse than one you set once.
 
 |  | Cloud | Offline |
 |---|---|---|
-| Speech | Groq `whisper-large-v3-turbo` | whisper.cpp, in-process |
+| Speech | Groq `whisper-large-v3-turbo` | **the same model**, via whisper.cpp in-process |
 | Cleanup | `openai/gpt-oss-120b` | your local llama.cpp model |
 | Structure | deterministic formatter | **identical** |
-| Speed | ~1–2 s | ~5–10 s |
+| Speed | ~1–2 s | slower — it's your CPU doing the work |
 | Needs internet | yes | no |
 | Your speech leaves the PC | yes | **never** |
 
 Turning offline on fetches what's missing. On a machine that already has a llama.cpp build
 and a GGUF model — another local-AI app, for instance — those are **reused rather than
-re-downloaded**, which can turn several gigabytes into none. Otherwise it's ~600 MB of
+re-downloaded**, which can turn several gigabytes into none. Otherwise it's ~1.8 GB of
 speech models and a ~24 MB CPU build of llama.cpp.
 
 > **Offline cleanup is verified, not trusted.** Small local models tend to narrate rather

@@ -1,5 +1,6 @@
 using System;
 using System.IO;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Whisper.net;
@@ -22,12 +23,16 @@ internal static class LocalWhisper
     public static string ModelDir => Path.Combine(AppContext.BaseDirectory, "models");
 
     // Measured on this project's reference machine (20-core CPU, 16s of speech):
-    //   Base      141MB   11.6x realtime
-    //   Small.en  465MB    3.5x realtime
+    //   Base            141MB   11.6x realtime   98% of expected words
+    //   Small.en        465MB    3.5x realtime   96%
+    //   LargeV3Turbo   ~1.6GB                    the model the cloud path uses
+    //
     // The live preview re-transcribes the whole clip each time, so it needs the fast
-    // model; the final pass runs once and can afford the accurate one.
+    // model. The final pass runs once, and accuracy there sets the ceiling on
+    // everything downstream — cleanup cannot recover a word that was never heard —
+    // so it uses the same model as the cloud rather than a smaller stand-in.
     public const GgmlType PreviewModel = GgmlType.Base;
-    public const GgmlType FinalModel = GgmlType.SmallEn;
+    public const GgmlType FinalModel = GgmlType.LargeV3Turbo;
 
     // One factory per model, both kept loaded. Alternating between them on every
     // cycle would otherwise re-read hundreds of megabytes from disk each time.
@@ -120,6 +125,22 @@ internal static class LocalWhisper
         }
         finally { Gate.Release(); }
     }
+
+    // Final-pass models in order of preference. The best one is the default, but a
+    // smaller one already on disk is far better than refusing to transcribe — which
+    // matters while the ~1.6GB preferred model is still downloading.
+    private static readonly GgmlType[] FinalPreference =
+        { GgmlType.LargeV3Turbo, GgmlType.SmallEn, GgmlType.Base };
+
+    public static GgmlType BestAvailableFinal()
+    {
+        foreach (var t in FinalPreference)
+            if (IsInstalled(t)) return t;
+        return FinalModel;
+    }
+
+    /// <summary>Enough installed to transcribe at all, even if not with the best model.</summary>
+    public static bool CanTranscribe => FinalPreference.Any(IsInstalled);
 
     public static bool BothModelsInstalled => IsInstalled(PreviewModel) && IsInstalled(FinalModel);
 
