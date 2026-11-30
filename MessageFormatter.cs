@@ -91,8 +91,21 @@ internal static class MessageFormatter
 
         while (lines.Count > 0)
         {
+            var raw = lines[^1].Trim();
             var last = lines[^1].TrimStart().ToLowerInvariant();
             if (last.Length == 0) { lines.RemoveAt(lines.Count - 1); continue; }
+
+            // A trailing line wholly wrapped in brackets or angle brackets is a model
+            // artefact, never dictation — "[End of thought process]", "<end_of_turn>".
+            // Local models emit these even when they otherwise answer correctly, and
+            // they are short enough that the plausibility check lets them through.
+            if (Regex.IsMatch(raw, @"^[\[<（(].{0,80}[\]>）)]$"))
+            {
+                onStripped?.Invoke(raw);
+                lines.RemoveAt(lines.Count - 1);
+                continue;
+            }
+
             if (CommentaryPrefixes.Any(p => last.StartsWith(p, StringComparison.Ordinal)))
             {
                 onStripped?.Invoke(lines[^1].Trim());

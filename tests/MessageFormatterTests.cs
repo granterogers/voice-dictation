@@ -167,6 +167,28 @@ public class MessageFormatterTests
         Assert.Equal(input, Strip(input));
     }
 
+    [Theory]
+    // Real artefacts seen from local models that otherwise answered correctly. They
+    // are short enough that the plausibility check lets them through, so they have to
+    // be removed here or they end up pasted.
+    [InlineData("[End of thought process]")]
+    [InlineData("<end_of_turn>")]
+    [InlineData("[/response]")]
+    public void Regression_a_trailing_bracketed_artefact_is_removed(string artefact)
+    {
+        var actual = Strip("Thanks for the update.\n\n" + artefact);
+        Assert.Equal("Thanks for the update.", actual);
+    }
+
+    [Fact]
+    public void Bracketed_text_inside_a_sentence_is_left_alone()
+    {
+        // Only a line that is ENTIRELY a bracketed marker is an artefact. An aside in
+        // brackets mid-message is something the user said.
+        const string input = "The quote (see attached) is ready.\n\nThanks.";
+        Assert.Equal(input, Strip(input));
+    }
+
     [Fact]
     public void Stripping_reports_what_it_removed()
     {
