@@ -1,4 +1,5 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -93,14 +94,14 @@ public partial class GeneralPage : Page
         InstallButton.Visibility = needSomething ? Visibility.Visible : Visibility.Collapsed;
         InstallButton.IsEnabled = !_installing;
         InstallButton.Content =
-            !speech && !canHost ? "Set up offline, about 1.8 GB"
-            : !speech ? "Install speech models, about 1.8 GB"
+            !speech && !canHost ? "Set up offline, about 165 MB"
+            : !speech ? "Install the speech model, about 141 MB"
             : "Install the local model, about 24 MB";
     }
 
-    // The speech models are roughly 1.8 GB, which on a slow link is a long wait, so
-    // progress is reported continuously rather than freezing the button — and the work
-    // happens off the UI thread.
+    // The speech model is about 140 MB. Progress is still reported continuously
+    // rather than freezing the button, because this runs on whatever connection the
+    // user has — and the work happens off the UI thread.
     private async void InstallClicked(object sender, RoutedEventArgs e)
     {
         if (_installing) return;
@@ -108,7 +109,9 @@ public partial class GeneralPage : Page
         InstallButton.IsEnabled = false;
 
         bool allOk = true;
-        foreach (var model in new[] { LocalWhisper.PreviewModel, LocalWhisper.FinalModel })
+        // Distinct: the preview and final passes use the same model, so this is one
+        // download, not two.
+        foreach (var model in new[] { LocalWhisper.PreviewModel, LocalWhisper.FinalModel }.Distinct())
         {
             if (LocalWhisper.IsInstalled(model)) continue;
 

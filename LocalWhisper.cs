@@ -24,17 +24,25 @@ internal static class LocalWhisper
 {
     public static string ModelDir => Path.Combine(AppContext.BaseDirectory, "models");
 
-    // Measured on this project's reference machine (20-core CPU, 16s of speech):
-    //   Base            141MB   11.6x realtime   98% of expected words
-    //   Small.en        465MB    3.5x realtime   96%
-    //   LargeV3Turbo   ~1.6GB                    the model the cloud path uses
+    // Measured on this project's reference machine, 13s of noisy speech, 10 threads
+    // (the count ChooseThreadCount picks on a 20-core CPU):
     //
-    // The live preview re-transcribes the whole clip each time, so it needs the fast
-    // model. The final pass runs once, and accuracy there sets the ceiling on
-    // everything downstream — cleanup cannot recover a word that was never heard —
-    // so it uses the same model as the cloud rather than a smaller stand-in.
+    //   Base          141MB    748ms   17.4x realtime
+    //   SmallEn       465MB   2217ms    5.9x
+    //   LargeV3Turbo  1.5GB   9423ms    1.4x
+    //
+    // Base is the default for BOTH passes, chosen by the user against these numbers.
+    // The obvious expectation — that the largest model is the most accurate and
+    // therefore the right one for the final pass — did not survive measurement: on
+    // that clip Base read "earlier" and "microvellum" correctly where SmallEn gave
+    // "only" and "micro vellum", while running three times faster. LargeV3Turbo was
+    // the most accurate of the three, but by one word, for twelve times the wait,
+    // and the wait after speaking stops is the thing users actually feel.
+    //
+    // Where the models still differ is domain nouns, and no cleanup pass can repair
+    // those: it cannot restore a word that was never heard.
     public const GgmlType PreviewModel = GgmlType.Base;
-    public const GgmlType FinalModel = GgmlType.LargeV3Turbo;
+    public const GgmlType FinalModel = GgmlType.Base;
 
     // whisper.cpp defaults to min(4, hardware_concurrency) threads, which on a
     // 20-core machine leaves most of the CPU idle while the user waits. Measured on
@@ -99,12 +107,18 @@ internal static class LocalWhisper
             long have = File.Exists(partial) ? new FileInfo(partial).Length : 0;
             try
             {
+                // Infinite, deliberately: HttpClient.Timeout covers reading the response
+                // body as well as the headers, so any finite value would abort a large
+                // download part-way through however healthy the connection. Stalls are
+                // caught per-read below instead.
                 using var http = new HttpClient { Timeout = Timeout.InfiniteTimeSpan };
                 using var req = new HttpRequestMessage(HttpMethod.Get, UrlFor(type));
                 if (have > 0) req.Headers.Range = new RangeHeaderValue(have, null);
 
+                using var connect = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                connect.CancelAfter(ConnectTimeout);
                 using var resp = await http.SendAsync(
-                    req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                    req, HttpCompletionOption.ResponseHeadersRead, connect.Token).ConfigureAwait(false);
 
                 // A server that ignores Range restarts the file, so the local copy has
                 // to go too or the two halves would be spliced into a corrupt model.
@@ -124,9 +138,33 @@ internal static class LocalWhisper
                 {
                     var buffer = new byte[1 << 20];
                     long done = have;
-                    int read;
-                    while ((read = await src.ReadAsync(buffer, ct).ConfigureAwait(false)) > 0)
+
+                    while (true)
                     {
+                        // Each read gets its own deadline. Without one a half-open
+                        // connection — the server gone, no FIN delivered — leaves this
+                        // await pending forever: the download simply stops, no exception
+                        // is thrown, and the retry loop below never runs. Observed in
+                        // practice, stuck at 754MB of 1.6GB for three hours with the
+                        // process still alive and the file untouched.
+                        using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        stall.CancelAfter(StallTimeout);
+
+                        int read;
+                        try
+                        {
+                            read = await src.ReadAsync(buffer, stall.Token).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+                        {
+                            // Surfaced as an IOException so the catch below treats it as
+                            // an ordinary transfer failure and resumes from the .part.
+                            throw new IOException(
+                                $"no data for {StallTimeout.TotalSeconds:0}s at {done / 1024 / 1024}MB");
+                        }
+
+                        if (read <= 0) break;
+
                         await dst.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
                         done += read;
                         onProgress?.Invoke(done, total);
@@ -157,6 +195,16 @@ internal static class LocalWhisper
     }
 
     private const int MaxDownloadAttempts = 8;
+
+    // How long to wait for the connection and headers. Generous, because this is one
+    // round trip to a CDN and a slow link should not be mistaken for a dead one.
+    private static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(60);
+
+    // How long a transfer may produce no bytes at all before it is treated as dead and
+    // resumed. Measured against the buffer rather than the whole download, so a slow
+    // but living connection is never interrupted: at 1MB reads even a 100 kB/s link
+    // delivers something every ten seconds.
+    private static readonly TimeSpan StallTimeout = TimeSpan.FromSeconds(45);
 
     // Whisper.net's downloader has no resume, so the model is fetched directly from
     // the same repository it would use.
@@ -211,11 +259,12 @@ internal static class LocalWhisper
         finally { Gate.Release(); }
     }
 
-    // Final-pass models in order of preference. The best one is the default, but a
-    // smaller one already on disk is far better than refusing to transcribe — which
-    // matters while the ~1.6GB preferred model is still downloading.
+    // Final-pass models in order of preference. Base first (see the measurements
+    // above); the larger two are only used when Base is somehow absent, since any
+    // model is better than refusing to transcribe. A machine that already downloaded
+    // LargeV3Turbo keeps the file but no longer waits for it.
     private static readonly GgmlType[] FinalPreference =
-        { GgmlType.LargeV3Turbo, GgmlType.SmallEn, GgmlType.Base };
+        { GgmlType.Base, GgmlType.SmallEn, GgmlType.LargeV3Turbo };
 
     public static GgmlType BestAvailableFinal()
     {
@@ -234,7 +283,9 @@ internal static class LocalWhisper
         get
         {
             long total = 0;
-            foreach (var t in new[] { PreviewModel, FinalModel })
+            // Distinct: preview and final are the same model now, and counting it
+            // twice would report double the disk actually used.
+            foreach (var t in new[] { PreviewModel, FinalModel }.Distinct())
                 if (IsInstalled(t)) total += new FileInfo(PathFor(t)).Length;
             return total;
         }

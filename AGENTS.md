@@ -193,12 +193,25 @@ against the enum by reflection rather than by eye.
 
 ### Verifying a UI change
 
-`dotnet build` proves nothing about whether a page renders. Build the screenshot
-harness pattern used for this work: a project that compiles the app's own `.cs` and
-`.xaml` with `StartupObject` pointed at a test entry point, opens a chosen page in a
-chosen theme, sets `Topmost` (Windows refuses foreground to a process the user has not
-interacted with), and captures the screen. Check both themes; the light/dark bug above
-was invisible until two screenshots came back identical.
+`dotnet build` proves nothing about whether a page renders. Build the harness pattern
+used for this work: a project that compiles the app's own `.cs` and `.xaml` with
+`StartupObject` pointed at a test entry point, and opens a chosen page or the tray menu
+in a chosen theme.
+
+**Render offscreen. Never bring a test window to the front.** The user works on this
+machine while you build, and a window that steals focus interrupts them — they have
+asked for this directly. Show the window at coordinates outside every monitor (e.g.
+`(-8000, -8000)`) and capture the control with `DrawToBitmap`, rather than fronting it
+and grabbing the screen.
+
+Offscreen capture is also simply *better*: screen grabs photographed whatever happened
+to be in front, needed `SetForegroundWindow` to be retried, and repeatedly lost the
+hover state. The offscreen render caught the tray menu's hover pill first time.
+
+Check both themes. The light/dark bug above was invisible until two screenshots came
+back identical, and the tray menu's asymmetric hover pill was only settled by sampling
+pixel colours across a row — an item reports a width 7px wider than the strip it may
+paint into, so eyeballing a 4px gap is not good enough.
 
 ## 8. Architecture notes that have already caused bugs
 

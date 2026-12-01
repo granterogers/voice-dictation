@@ -43,7 +43,7 @@
                     <StackPanel>
                         <TextBlock Style="{StaticResource RowTitle}" Text="Keep everything on this PC" />
                         <TextBlock Style="{StaticResource RowCaption}"
-                                   Text="Works without internet and nothing is sent anywhere. Slower, and needs about 1.8 GB of models." />
+                                   Text="Works without internet and nothing is sent anywhere. A little slower, and needs about 165 MB of models." />
                     </StackPanel>
                 </RadioButton>
 
