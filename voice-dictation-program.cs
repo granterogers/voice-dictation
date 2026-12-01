@@ -949,6 +949,10 @@ sealed class AudioRecorder : IDisposable
     private readonly int _leadInBytes;
     private int _leadInDropped;
 
+    public int LeadInBytes => _leadInBytes;
+    public int LeadInBytesDropped => _leadInDropped;
+    public double ElapsedSeconds => (DateTime.UtcNow - _startTime).TotalSeconds;
+
     public AudioRecorder(int deviceIndex = -1, double leadInSeconds = 0)
     {
         _leadInBytes = (int)(Math.Max(0, leadInSeconds) * SAMPLE_RATE * 2);
@@ -962,36 +966,79 @@ sealed class AudioRecorder : IDisposable
             DeviceNumber = deviceIndex < 0 ? 0 : deviceIndex
         };
         _capture.DataAvailable += OnData;
-        _capture.RecordingStopped += (_, _) => _done.Set();
+        // NAudio reports a fault in the capture callback here rather than throwing it
+        // anywhere a caller can see. Discarding it made an exception inside OnData
+        // look exactly like the user not speaking: recording simply stopped, and the
+        // pipeline reported "No speech detected".
+        _capture.RecordingStopped += (_, e) =>
+        {
+            if (e?.Exception is not null)
+                Log.Write("CAPTURE-FAILED",
+                    $"{e.Exception.GetType().Name}: {e.Exception.Message}");
+            _done.Set();
+        };
     }
 
     public void Start() { _startTime = DateTime.UtcNow; _capture.StartRecording(); }
     public void StopNow() { try { _capture.StopRecording(); } catch { } }
     public void WaitUntilDone() => _done.Wait();
 
-    public byte[] GetCurrentWav() { lock (_lock) { _writer.Flush(); return _ms.ToArray(); } }
-    public byte[] GetFinalWav() { lock (_lock) { _writer.Flush(); return _ms.ToArray(); } }
+    public byte[] GetCurrentWav() { lock (_lock) { _writer.Flush(); return SilenceLeadIn(_ms.ToArray()); } }
+    public byte[] GetFinalWav() { lock (_lock) { _writer.Flush(); return SilenceLeadIn(_ms.ToArray()); } }
+
+    /// <summary>
+    /// Replaces the start of the recording with digital silence, so the start chime
+    /// never reaches Whisper. Whisper labels non-speech rather than ignoring it: the
+    /// app's own enter_voice_mode.mp3 transcribes as "[Music]", or "[BEEP]" with
+    /// silence around it, and on a short dictation that artefact is the whole message.
+    ///
+    /// Zeroed rather than cut out, so the WAV's length and header stay exactly as
+    /// NAudio wrote them. Trimming would mean rewriting the RIFF and data sizes, and
+    /// this project has already lost time to assuming where a WAV's audio begins.
+    /// </summary>
+    private byte[] SilenceLeadIn(byte[] wav)
+    {
+        if (_leadInBytes <= 0 || wav is null) return wav;
+
+        int data = FindDataChunk(wav);
+        if (data < 0) return wav;
+
+        int zero = Math.Min(_leadInBytes, wav.Length - data);
+        if (zero > 0) Array.Clear(wav, data, zero);
+        _leadInDropped = zero;      // reported in the log, for diagnosis
+        return wav;
+    }
+
+    /// <summary>Offset of the first audio byte, found rather than assumed.</summary>
+    private static int FindDataChunk(byte[] wav)
+    {
+        // Walk the RIFF chunks. A PCM header is usually 44 bytes, but an 18-byte fmt
+        // chunk pushes the audio to 46, and a LIST chunk pushes it further still.
+        for (int i = 12; i + 8 <= wav.Length;)
+        {
+            int size = BitConverter.ToInt32(wav, i + 4);
+            if (wav[i] == 'd' && wav[i + 1] == 'a' && wav[i + 2] == 't' && wav[i + 3] == 'a')
+                return i + 8;
+            if (size <= 0) return -1;
+            i += 8 + size + (size % 2);   // chunks are word-aligned
+        }
+        return -1;
+    }
 
     private void OnData(object sender, WaveInEventArgs e)
     {
-        int offset = 0;
-        int count = e.BytesRecorded;
+        // Everything is written, exactly as it arrives. An earlier attempt dropped the
+        // lead-in here instead - skipping bytes, shifting offsets and returning early
+        // from this callback - and capture then stopped roughly a second in, every
+        // time, reporting "No speech detected". The cause was never pinned down, which
+        // is the point: this callback runs on NAudio's capture thread, and a fault in
+        // it surfaces only through RecordingStopped. Keep it boring.
+        //
+        // The chime is removed from the audio in GetCurrentWav/GetFinalWav instead,
+        // where a mistake cannot take the microphone down with it.
+        lock (_lock) { _writer.Write(e.Buffer, 0, e.BytesRecorded); _totalBytesWritten += e.BytesRecorded; }
 
-        // Drop the lead-in before anything else sees it, so the chime cannot reach the
-        // transcript OR set SpeechDetected - a loud enough chime would otherwise look
-        // like speech and defeat the near-silence guard.
-        if (_leadInDropped < _leadInBytes)
-        {
-            int drop = Math.Min(_leadInBytes - _leadInDropped, count);
-            _leadInDropped += drop;
-            offset += drop;
-            count -= drop;
-            if (count <= 0) return;
-        }
-
-        lock (_lock) { _writer.Write(e.Buffer, offset, count); _totalBytesWritten += count; }
-
-        double rms = ComputeRms(e.Buffer, offset, count);
+        double rms = ComputeRms(e.Buffer, e.BytesRecorded);
         double elapsed = (DateTime.UtcNow - _startTime).TotalSeconds;
         double chunkSec = (double)e.BytesRecorded / _capture.WaveFormat.AverageBytesPerSecond;
 
@@ -1002,7 +1049,12 @@ sealed class AudioRecorder : IDisposable
         // threshold, so the old silence auto-stop effectively never fired.
         lock (_lock)
         {
-            if (rms > SILENCE_THRESHOLD) { _speechStarted = true; _silenceAccum = 0; }
+            // While still inside the lead-in, loud audio is the app's own start chime,
+            // not the user. Letting it set _speechStarted would defeat the near-silence
+            // guard that stops Whisper hallucinating on an empty room.
+            bool inLeadIn = _totalBytesWritten <= _leadInBytes;
+
+            if (!inLeadIn && rms > SILENCE_THRESHOLD) { _speechStarted = true; _silenceAccum = 0; }
             else if (_speechStarted) _silenceAccum += chunkSec;
         }
 
@@ -1016,12 +1068,11 @@ sealed class AudioRecorder : IDisposable
         }
     }
 
-    private static double ComputeRms(byte[] buf, int offset, int len)
+    private static double ComputeRms(byte[] buf, int len)
     {
         int n = len / 2; if (n == 0) return 0;
         double sum = 0;
-        for (int i = offset; i < offset + len; i += 2)
-        { double v = BitConverter.ToInt16(buf, i) / 32768.0; sum += v * v; }
+        for (int i = 0; i < len; i += 2) { double v = BitConverter.ToInt16(buf, i) / 32768.0; sum += v * v; }
         return Math.Sqrt(sum / n);
     }
 
@@ -1542,7 +1593,13 @@ sealed class TrayApp : ApplicationContext
         // and Whisper answers near-silence with confident hallucinated filler.
         if (!rec.SpeechDetected)
         {
-            Log.Write("NO SPEECH", $"{finalWav.Length} bytes captured, never exceeded threshold");
+            // Everything needed to tell "the user said nothing" apart from "the capture
+            // died" or "the lead-in ate the audio", in one line: a bare byte count sent
+            // the last investigation down three wrong paths.
+            Log.Write("NO SPEECH",
+                $"{finalWav.Length} wav bytes, {rec.TotalBytesWritten} recorded, "
+                + $"{rec.LeadInBytesDropped}/{rec.LeadInBytes} lead-in dropped, "
+                + $"{rec.ElapsedSeconds:0.00}s elapsed, device {_settings.InputDeviceIndex}");
             PlaySound(_settings.SoundErrorPath);
             _overlay.SetStatus("❌ No speech detected");
             await Task.Delay(1500); _overlay.HideOverlay(); return;
