@@ -73,6 +73,16 @@ static class Theme
     public static Font UI(float size = 9f, FontStyle style = FontStyle.Regular)
         => new Font("Segoe UI", size, style);
 
+    // The Settings window's body type (docs\UI-STYLE.md §2: Segoe UI Variable Text,
+    // 14 device-independent pixels, which is 10.5pt). Constructed by name with a
+    // fallback, because Segoe UI Variable only exists from Windows 11 and GDI+
+    // silently substitutes a default rather than throwing when a family is absent.
+    public static Font MenuFont()
+    {
+        try { return new Font("Segoe UI Variable Text", 10.5f); }
+        catch (ArgumentException) { return new Font("Segoe UI", 10.5f); }
+    }
+
     public static GraphicsPath RoundRect(Rectangle r, int radius)
     {
         int d = radius * 2;
@@ -87,45 +97,168 @@ static class Theme
     }
 }
 
-// Dark/light tray context menu. The stock renderer always paints system colours,
-// so both the colour table and the item rendering are replaced.
-sealed class ThemedMenuColors : ProfessionalColorTable
+// ============================================================================
+// The tray menu, painted to match the Settings window (docs\UI-STYLE.md).
+//
+// Built on ToolStripRenderer rather than ToolStripProfessionalRenderer: the
+// Professional renderer insists on gradients, a full-bleed selection bar and
+// square corners, all of which had to be fought rather than configured. Every
+// surface here is drawn from scratch instead.
+//
+// Differences from the stock menu, each one from the guide:
+//   * 8px rounded corners on the menu, 4px on the hovered item (§2 corners).
+//   * SurfaceCard fill with a 1px BorderSoft outline, no shadow gradient.
+//   * Segoe UI Variable Text at body size, as the Settings pages use.
+//   * A quiet neutral hover rather than a full-width accent bar. §1 keeps the
+//     accent for what is on or selected; a menu item being pointed at is
+//     neither, and Windows 11's own menus hover neutrally too.
+//   * Segoe Fluent Icons glyphs in a left gutter, so the menu reads like the
+//     navigation rail it sits beside.
+// ============================================================================
+// Segoe Fluent Icons glyphs, by code point.
+//
+// These characters sit in the Unicode Private Use Area. Written literally in source
+// they are an invisible box that renders as a wrong letter in any editor without the
+// font, and that survives only as long as every tool in the chain preserves the
+// file's encoding. Built from their numbers instead, they stay readable and cannot
+// be mangled.
+//
+// Code points are from Microsoft's Segoe Fluent Icons list.
+static class FluentGlyph
 {
-    public override Color ToolStripDropDownBackground => Theme.Card;
-    public override Color MenuItemSelected => Theme.Accent;
-    public override Color MenuItemSelectedGradientBegin => Theme.Accent;
-    public override Color MenuItemSelectedGradientEnd => Theme.Accent;
-    public override Color MenuItemBorder => Theme.Accent;
-    public override Color MenuBorder => Theme.CardEdge;
-    public override Color ImageMarginGradientBegin => Theme.Card;
-    public override Color ImageMarginGradientMiddle => Theme.Card;
-    public override Color ImageMarginGradientEnd => Theme.Card;
-    public override Color SeparatorDark => Theme.CardEdge;
-    public override Color SeparatorLight => Theme.CardEdge;
+    private static string Of(int codePoint) => char.ConvertFromUtf32(codePoint);
+
+    public static string Help => Of(0xE897);        // question mark in a circle
+    public static string Settings => Of(0xE713);    // gear
+    public static string Power => Of(0xE7E8);       // power button
 }
 
-sealed class ThemedMenuRenderer : ToolStripProfessionalRenderer
+sealed class FluentMenuRenderer : ToolStripRenderer
 {
-    public ThemedMenuRenderer() : base(new ThemedMenuColors()) { }
+    private const int MenuRadius = 8;
+    private const int ItemRadius = 4;
+    private const int GlyphGutter = 30;   // 12 left pad + 18 glyph box
 
-    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    /// <summary>
+    /// The horizontal gap between the hover pill and the menu's edge. It is applied as
+    /// the ContextMenuStrip's own Padding (see MenuPadding), not subtracted from the
+    /// item's width here: an item is wider than the area it may paint, so insetting by
+    /// hand produced a gap on the left and none on the right.
+    /// </summary>
+    public const int SidePad = 4;
+
+    /// <summary>Padding every menu using this renderer must set.</summary>
+    public static Padding MenuPadding => new(SidePad, SidePad, SidePad, SidePad);
+
+    /// <summary>The Segoe Fluent Icons glyph to draw, set as a menu item's Tag.</summary>
+    public static ToolStripMenuItem WithGlyph(ToolStripMenuItem item, string glyph)
     {
-        e.TextColor = !e.Item.Enabled ? Theme.Muted
-                    : e.Item.Selected ? Color.White
-                    : Theme.Text;
-        base.OnRenderItemText(e);
+        item.Tag = glyph;
+        return item;
     }
 
     protected override void OnRenderToolStripBackground(ToolStripRenderEventArgs e)
     {
-        using var b = new SolidBrush(Theme.Card);
-        e.Graphics.FillRectangle(b, e.AffectedBounds);
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.Clear(Theme.Card);
+
+        var r = new Rectangle(Point.Empty, e.ToolStrip.Size);
+
+        // Clipping the window to the rounded path is what actually removes the
+        // square corners: painting rounded inside a square window just leaves the
+        // old corners showing through.
+        using (var path = Theme.RoundRect(r, MenuRadius))
+            e.ToolStrip.Region = new Region(path);
+
+        using var fill = new SolidBrush(Theme.Card);
+        using var body = Theme.RoundRect(r, MenuRadius);
+        g.FillPath(fill, body);
     }
 
     protected override void OnRenderToolStripBorder(ToolStripRenderEventArgs e)
     {
-        using var p = new Pen(Theme.CardEdge);
-        var r = e.AffectedBounds;
-        e.Graphics.DrawRectangle(p, 0, 0, r.Width - 1, r.Height - 1);
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        var r = new Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+        using var pen = new Pen(Theme.CardEdge);
+        using var path = Theme.RoundRect(r, MenuRadius);
+        g.DrawPath(pen, path);
+    }
+
+    protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e)
+    {
+        var g = e.Graphics;
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+
+        if (e.Item.Selected && e.Item.Enabled)
+        {
+            var r = PillBounds(e.Item);
+            using var fill = new SolidBrush(Theme.CardHover);
+            using var path = Theme.RoundRect(r, ItemRadius);
+            g.FillPath(fill, path);
+        }
+
+        if (e.Item.Tag is string glyph && glyph.Length > 0)
+            DrawGlyph(g, glyph, e.Item);
+    }
+
+    /// <summary>
+    /// The hover pill, in the item's own coordinates.
+    ///
+    /// Measured from the OWNING STRIP's client width, not the item's. An item in a
+    /// dropdown is laid out wider than the area it may paint, so insetting its own
+    /// width left a gap on one side and none on the other; and a ToolStripDropDownMenu
+    /// computes its horizontal layout itself, so setting Padding on the strip does not
+    /// move the items either. Both were measured pixel by pixel before landing here.
+    /// </summary>
+    private static Rectangle PillBounds(ToolStripItem item)
+    {
+        int itemX = item.Bounds.X;
+        int stripW = item.Owner?.ClientSize.Width ?? item.Width;
+        int width = Math.Max(1, stripW - SidePad * 2);
+        // Graphics is translated to the item's origin, so convert from strip space.
+        return new Rectangle(SidePad - itemX, 1, width, item.Height - 2);
+    }
+
+    private static void DrawGlyph(Graphics g, string glyph, ToolStripItem item)
+    {
+        // Segoe Fluent Icons ships with Windows 11. If it is ever missing the
+        // fallback renders a blank box rather than a wrong letter, so the menu
+        // degrades to text-only instead of looking broken.
+        using var font = new Font("Segoe Fluent Icons", 11f, FontStyle.Regular,
+                                  GraphicsUnit.Point, 0, false);
+        using var brush = new SolidBrush(item.Enabled ? Theme.Text : Theme.Muted);
+        var box = new Rectangle(12, 0, 18, item.Height);
+        using var fmt = new StringFormat
+        {
+            Alignment = StringAlignment.Center,
+            LineAlignment = StringAlignment.Center,
+        };
+        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+        g.DrawString(glyph, font, brush, box, fmt);
+    }
+
+    protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
+    {
+        e.TextColor = e.Item.Enabled ? Theme.Text : Theme.Muted;
+        e.TextFont = Theme.MenuFont();
+        // Leave room for the glyph gutter; the base renderer would centre on the
+        // whole item and overlap it.
+        e.TextRectangle = new Rectangle(
+            GlyphGutter, e.TextRectangle.Y,
+            Math.Max(0, e.Item.Width - GlyphGutter - 16), e.TextRectangle.Height);
+        e.TextFormat |= TextFormatFlags.VerticalCenter | TextFormatFlags.Left;
+        base.OnRenderItemText(e);
+    }
+
+    protected override void OnRenderSeparator(ToolStripSeparatorRenderEventArgs e)
+    {
+        // Inset to the text column rather than edge to edge, as Fluent menus do.
+        // Aligned to the hover pill, inset a little further, as Fluent menus do.
+        var pill = PillBounds(e.Item);
+        int y = e.Item.Height / 2;
+        using var pen = new Pen(Theme.CardEdge);
+        e.Graphics.DrawLine(pen, pill.Left + 8, y, pill.Right - 8, y);
     }
 }

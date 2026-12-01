@@ -78,6 +78,26 @@ static class SoundPlayback
         // indistinguishable from sounds being switched off.
         catch (Exception ex) { Log.Write("SOUND-FAILED", $"{Path.GetFileName(path)}: {ex.GetType().Name}: {ex.Message}"); }
     }
+
+    /// <summary>
+    /// How long a sound file plays for, or 0 if it cannot be read. Used to work out
+    /// how much of the start of a recording is the app's own chime rather than the
+    /// user (see AudioRecorder's lead-in).
+    /// </summary>
+    public static double DurationSeconds(string path)
+    {
+        try
+        {
+            if (string.IsNullOrEmpty(path) || !File.Exists(path)) return 0;
+            using var reader = new NAudio.Wave.AudioFileReader(path);
+            return reader.TotalTime.TotalSeconds;
+        }
+        catch (Exception ex)
+        {
+            Log.Write("SOUND-DURATION-FAILED", $"{Path.GetFileName(path)}: {ex.Message}");
+            return 0;
+        }
+    }
 }
 
 static class AppVersion
@@ -915,8 +935,23 @@ sealed class AudioRecorder : IDisposable
     public int BytesSinceLastChunk { get { lock (_lock) return _totalBytesWritten - _bytesAtLastChunk; } }
     public void MarkChunkSent() { lock (_lock) _bytesAtLastChunk = _totalBytesWritten; }
 
-    public AudioRecorder(int deviceIndex = -1)
+    // Audio to throw away at the very start of a recording, before anything is
+    // written or measured.
+    //
+    // The start chime plays through the speakers at the moment the microphone opens,
+    // so the microphone hears it. Whisper does not ignore it: fed the app's own
+    // enter_voice_mode.mp3 it returns "[Music]", and with silence around it "[BEEP]".
+    // On a short dictation that artefact IS the message - one logged transcript was
+    // the single word "Oh".
+    //
+    // Counted in bytes rather than by clock, so it is exact regardless of how late
+    // the first buffer arrives.
+    private readonly int _leadInBytes;
+    private int _leadInDropped;
+
+    public AudioRecorder(int deviceIndex = -1, double leadInSeconds = 0)
     {
+        _leadInBytes = (int)(Math.Max(0, leadInSeconds) * SAMPLE_RATE * 2);
 
         _ms = new MemoryStream();
         var fmt = new WaveFormat(SAMPLE_RATE, 16, 1);
@@ -939,9 +974,24 @@ sealed class AudioRecorder : IDisposable
 
     private void OnData(object sender, WaveInEventArgs e)
     {
-        lock (_lock) { _writer.Write(e.Buffer, 0, e.BytesRecorded); _totalBytesWritten += e.BytesRecorded; }
+        int offset = 0;
+        int count = e.BytesRecorded;
 
-        double rms = ComputeRms(e.Buffer, e.BytesRecorded);
+        // Drop the lead-in before anything else sees it, so the chime cannot reach the
+        // transcript OR set SpeechDetected - a loud enough chime would otherwise look
+        // like speech and defeat the near-silence guard.
+        if (_leadInDropped < _leadInBytes)
+        {
+            int drop = Math.Min(_leadInBytes - _leadInDropped, count);
+            _leadInDropped += drop;
+            offset += drop;
+            count -= drop;
+            if (count <= 0) return;
+        }
+
+        lock (_lock) { _writer.Write(e.Buffer, offset, count); _totalBytesWritten += count; }
+
+        double rms = ComputeRms(e.Buffer, offset, count);
         double elapsed = (DateTime.UtcNow - _startTime).TotalSeconds;
         double chunkSec = (double)e.BytesRecorded / _capture.WaveFormat.AverageBytesPerSecond;
 
@@ -966,11 +1016,12 @@ sealed class AudioRecorder : IDisposable
         }
     }
 
-    private static double ComputeRms(byte[] buf, int len)
+    private static double ComputeRms(byte[] buf, int offset, int len)
     {
         int n = len / 2; if (n == 0) return 0;
         double sum = 0;
-        for (int i = 0; i < len; i += 2) { double v = BitConverter.ToInt16(buf, i) / 32768.0; sum += v * v; }
+        for (int i = offset; i < offset + len; i += 2)
+        { double v = BitConverter.ToInt16(buf, i) / 32768.0; sum += v * v; }
         return Math.Sqrt(sum / n);
     }
 
@@ -1002,6 +1053,11 @@ sealed class TrayApp : ApplicationContext
     // Click-to-start with no speech at all: give up rather than hold the overlay open
     // until the recorder's 120s hard cap.
     private const int MANUAL_IDLE_TIMEOUT_SEC = 15;
+
+    // Added to the start sound's own length before deciding how much of the recording
+    // to ignore. Covers the delay between Play() returning and the speakers actually
+    // sounding, plus the chime's decay tail.
+    private const double START_CHIME_MARGIN_SEC = 0.25;
 
     private const string TRAY_TEXT_IDLE = "Voice Dictation — click or Win+\\ to dictate";
     private const string TRAY_TEXT_ACTIVE = "Voice Dictation — recording (click to stop)";
@@ -1104,26 +1160,37 @@ sealed class TrayApp : ApplicationContext
     {
         var m = new ContextMenuStrip
         {
-            Renderer = new ThemedMenuRenderer(),
+            Renderer = new FluentMenuRenderer(),
             BackColor = Theme.Card,
             ForeColor = Theme.Text,
-            Font = Theme.UI(9.5f),
+            Font = Theme.MenuFont(),
             ShowImageMargin = false,
-            DropShadowEnabled = true
+            // The menu paints its own 1px outline on a rounded path; the system
+            // shadow is drawn against the square window and shows the old corners.
+            DropShadowEnabled = false,
+            // The renderer owns this: the hover pill is drawn at full item width and
+            // relies on the strip's padding for its inset.
+            Padding = FluentMenuRenderer.MenuPadding,
         };
 
         // No title row: the tray tooltip already names the app and the hotkey.
-        m.Items.Add(Item("Getting Started", (_, _) => OpenGuide()));
-        m.Items.Add(Item("Settings…", (_, _) => OpenSettings()));
+        // Glyphs are Segoe Fluent Icons, named by code point rather than written as
+        // characters: they live in the Private Use Area, so in source they are an
+        // invisible box whose meaning depends on the file's encoding surviving every
+        // tool that touches it.
+        m.Items.Add(FluentMenuRenderer.WithGlyph(
+            Item("Getting started", (_, _) => OpenGuide()), FluentGlyph.Help));
+        m.Items.Add(FluentMenuRenderer.WithGlyph(
+            Item("Settings", (_, _) => OpenSettings()), FluentGlyph.Settings));
         m.Items.Add(new ToolStripSeparator());
-        m.Items.Add(Item("Quit", (_, _) =>
+        m.Items.Add(FluentMenuRenderer.WithGlyph(Item("Quit", (_, _) =>
         {
             HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ID);
             HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ESCAPE);
             LocalLlmHost.Stop();
             LocalWhisper.Unload();
             _trayIcon.Visible = false; Application.Exit();
-        }));
+        }), FluentGlyph.Power));
         return m;
 
         static ToolStripMenuItem Item(string text, EventHandler onClick)
@@ -1308,9 +1375,18 @@ sealed class TrayApp : ApplicationContext
         Log.Write("MODE", (_manualStopOnly ? "click-started" : "hotkey-started")
             + (idleStopSec > 0 ? $", auto-stop after {idleStopSec}s with no new words" : ", manual stop only"));
 
-        using var rec = new AudioRecorder(_settings.InputDeviceIndex);
+        // Skip past the start chime. Its real length is read from the file rather than
+        // assumed, because the sound is user-configurable: the bundled Claude set runs
+        // 0.60s, but a Windows scheme sound can be twice that. The margin covers the
+        // gap between asking for playback and the speakers actually producing sound.
+        double leadIn = _settings.SoundsEnabled
+            ? SoundPlayback.DurationSeconds(_settings.SoundStartPath) + START_CHIME_MARGIN_SEC
+            : 0;
+
+        using var rec = new AudioRecorder(_settings.InputDeviceIndex, leadIn);
         _activeRecorder = rec;
         rec.Start();
+        if (leadIn > 0) Log.Write("LEAD-IN", $"ignoring first {leadIn:0.00}s (start sound)");
 
         // Best live text we have so far (accumulates across preview calls)
         string liveText = "";
@@ -1367,8 +1443,11 @@ sealed class TrayApp : ApplicationContext
                     Log.Write("AUTO-STOP", wordsIdle
                         ? $"no new words for {idle.SecondsSinceNewWords:0.0}s (threshold {idleStopSec}s, {idle.WordCount} words)"
                         : $"no sound for {rec.SilenceSeconds:0.0}s (threshold {idleStopSec}s, no live transcription)");
-                    PlayDoneOnce();
+                    // Stop FIRST, then play. The other way round the microphone is
+                    // still open while the finish chime sounds, so the chime lands in
+                    // the tail of the recording and Whisper transcribes it as "[BEEP]".
                     rec.StopNow();
+                    PlayDoneOnce();
                 }
             }
 
