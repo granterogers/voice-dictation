@@ -162,8 +162,53 @@ internal static class MessageFormatter
 
     // Deterministic fallback formatting so greeting/body/sign-off structure and paragraph
     // breaks always land, regardless of whether the AI cleanup pass applied them.
+    // Whisper labels non-speech audio rather than ignoring it, so any sound the
+    // microphone hears arrives as a bracketed token in the transcript. The app's own
+    // start chime transcribes as "[Music]" on its own and "[BEEP]" with silence around
+    // it; a cough, a notification or a door can produce the others.
+    //
+    // The recorder now drops the chime before it is ever written (see AudioRecorder's
+    // lead-in), so this is the second line of defence, for sounds the app does not
+    // make and cannot time.
+    //
+    // Deliberately a fixed vocabulary rather than "anything in brackets": dictation
+    // legitimately contains brackets, and silently deleting a user's own aside would
+    // be far worse than leaving one stray label.
+    internal static readonly string[] SoundEventWords =
+    {
+        "beep", "beeping", "music", "silence", "blank_audio", "noise", "sound",
+        "sounds", "applause", "laughter", "laughs", "click", "clicking", "chime",
+        "ding", "static", "inaudible", "bell", "buzz", "buzzer", "tone", "no audio",
+    };
+
+    /// <summary>
+    /// Removes Whisper's non-speech labels wherever they appear, not only at the end.
+    /// </summary>
+    internal static string StripSoundEvents(string text, Action<string> onStripped = null)
+    {
+        if (string.IsNullOrEmpty(text)) return text ?? "";
+
+        var cleaned = Regex.Replace(text, @"[\[\(<]\s*([A-Za-z_][A-Za-z_ ]{0,28})\s*[\]\)>]", m =>
+        {
+            var inner = m.Groups[1].Value.Trim().ToLowerInvariant();
+            // "upbeat music", "soft chime" and similar qualify on their head noun.
+            bool isSoundEvent = SoundEventWords.Contains(inner)
+                || SoundEventWords.Any(w => inner.EndsWith(" " + w, StringComparison.Ordinal));
+            if (!isSoundEvent) return m.Value;
+            onStripped?.Invoke(m.Value);
+            return "";
+        });
+
+        // Removing a token mid-sentence leaves a double space or a space before a
+        // comma, which NormalizeTypography would otherwise have to guess at.
+        cleaned = Regex.Replace(cleaned, @"[ \t]{2,}", " ");
+        cleaned = Regex.Replace(cleaned, @" +([,.!?;:])", "$1");
+        return cleaned.Trim();
+    }
+
     internal static string EnforceMessageStructure(string text)
     {
+        text = StripSoundEvents(text);
         text = NormalizeTypography(text);
         if (text.Length == 0) return text;
 

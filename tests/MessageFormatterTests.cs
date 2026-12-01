@@ -255,4 +255,61 @@ public class MessageFormatterTests
         var once = Format(input);
         Assert.Equal(once, Format(once));
     }
+
+    // ------------------------------------------------- chime / non-speech labels
+
+    [Theory]
+    // The app's own start chime, measured through the shipping model: it transcribes
+    // as "[Music]" alone and "[BEEP]" with silence around it. One logged dictation
+    // came back as nothing but the chime.
+    [InlineData("[BEEP]")]
+    [InlineData("[Music]")]
+    [InlineData("[silence]")]
+    [InlineData("[BLANK_AUDIO]")]
+    [InlineData("(upbeat music)")]
+    public void Regression_a_transcript_that_is_only_a_chime_produces_nothing(string input)
+    {
+        Assert.Equal("", Format(input));
+    }
+
+    [Fact]
+    public void Regression_the_start_chime_is_removed_from_the_front_of_a_message()
+    {
+        // StripTrailingCommentary only removed a bracketed artefact on the LAST line,
+        // so a chime at the start of the dictation survived into the paste.
+        var actual = Format("[BEEP] Hi Trevor, just checking in. Thanks");
+        Assert.DoesNotContain("BEEP", actual);
+        Assert.StartsWith("Hi Trevor,", actual);
+        // Capitalised, because splitting the greeting onto its own line starts a
+        // new sentence - that is the formatter working, not the chime strip.
+        Assert.Contains("Just checking in", actual);
+    }
+
+    [Fact]
+    public void Regression_the_finish_chime_is_removed_from_the_end_of_a_message()
+    {
+        var actual = Format("Hi Trevor, just checking in. Thanks [BEEP]");
+        Assert.DoesNotContain("BEEP", actual);
+        Assert.Contains("Thanks", actual);
+    }
+
+    [Fact]
+    public void A_chime_in_the_middle_does_not_leave_a_double_space_or_stray_comma()
+    {
+        var actual = Format("I went to the shop [BEEP] , and then home.");
+        Assert.DoesNotContain("BEEP", actual);
+        Assert.DoesNotContain("  ", actual);
+        Assert.DoesNotContain(" ,", actual);
+    }
+
+    [Theory]
+    // Dictation legitimately contains brackets. Stripping "anything bracketed" would
+    // silently delete the user's own words, which is worse than leaving a stray label.
+    [InlineData("Send it to John (the new starter) today.", "the new starter")]
+    [InlineData("The total was high (about 2000) last month.", "about 2000")]
+    [InlineData("Check the [draft] before sending.", "draft")]
+    public void Brackets_that_are_not_sound_labels_are_kept(string input, string keep)
+    {
+        Assert.Contains(keep, Format(input));
+    }
 }
