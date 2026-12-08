@@ -98,4 +98,42 @@ public class CleanupGuardTests
 
         Assert.True(MessageFormatter.IsPlausibleCleanup(Dictated, reply));
     }
+
+    // ------------------------------------------------- narration, not cleanup
+
+    [Theory]
+    // Exactly what gemma-4-E4B returned when the prompt listed its rules as a
+    // numbered procedure: it worked through them out loud and ran out of tokens
+    // before producing any cleaned text.
+    [InlineData("The user wants me to clean up a dictation transcript. The input is...")]
+    [InlineData("Thinking process: first identify the greeting, then the sign-off.")]
+    [InlineData("**Identify Greeting/Sign-off:** there is no explicit greeting here.")]
+    [InlineData("1. **Apply Formatting Rules:** start directly with the body.")]
+    [InlineData("Let me analyse this transcript before rewriting it properly.")]
+    [InlineData("My thinking process: identify the greeting first.")]
+    public void Regression_a_reply_that_narrates_the_task_is_rejected(string reply)
+    {
+        Assert.True(MessageFormatter.LooksLikeReasoning(reply));
+    }
+
+    [Theory]
+    // Dictation that merely mentions users, steps or analysis must still pass.
+    [InlineData("The user guide is attached, let me know if it helps.")]
+    [InlineData("First, I went to the shop, and then I came home again.")]
+    [InlineData("Step 1 of the install is done, I will do the rest tomorrow.")]
+    [InlineData("Hi Sarah,\n\nThanks for your patience.\n\nBest wishes.")]
+    public void Ordinary_dictation_is_not_mistaken_for_narration(string reply)
+    {
+        Assert.False(MessageFormatter.LooksLikeReasoning(reply));
+    }
+
+    [Fact]
+    public void Regression_narration_is_rejected_even_when_the_word_counts_look_plausible()
+    {
+        // The length guard alone passed this: it is close enough in size to the
+        // original, and repeats enough of its words.
+        const string original = "check the log and publish and run a few dictations";
+        const string reply = "The user wants me to check the log and publish and run a few dictations";
+        Assert.False(MessageFormatter.IsPlausibleCleanup(original, reply));
+    }
 }

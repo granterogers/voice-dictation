@@ -169,20 +169,11 @@ class AppSettings
 
     // false = Groq cloud (default). true = local models only, nothing leaves the PC.
     public bool OfflineMode { get; set; } = false;
-    public string PolishPrompt { get; set; } =
-        "You are a dictation cleanup assistant. Fix punctuation, capitalization, and sentence structure. Keep the user's tone and meaning exactly. Do NOT add, remove, or change any content beyond fixing grammar.\n\n" +
-        "Format the result like a well-structured email or message:\n" +
-        "- If there is a greeting (e.g. \"Hi Sarah\", \"Hey team\"), it ALWAYS goes alone on the first line, followed by a blank line — even in a short message.\n" +
-        "- If there is a closing/sign-off (e.g. \"Thanks\", \"Best wishes\", \"Best regards\", a name), it ALWAYS goes alone on its own line at the end, separated from the body by a blank line — even in a short message.\n" +
-        "- The body sits between the greeting and sign-off. NEVER write more than 2-3 sentences in a row without breaking to a new paragraph. Break to a new paragraph at every step, topic shift, or transition word (\"But\", \"So\", \"Also\", \"Then\", \"After that\", \"Thereafter\", \"However\"). Separate every paragraph with exactly one blank line. A long explanation must become several short paragraphs — never one dense block of text.\n" +
-        "- If there is no greeting or sign-off at all, don't invent one — just apply the same 2-3-sentence paragraph rule to the whole text.\n\n" +
-        "Example 1 input: \"Hi Sergio thanks for reaching out if you could kindly provide me a phone number to reach you I will give you a call best wishes\"\n" +
-        "Example 1 output:\n" +
-        "Hi Sergio,\n\nThanks for reaching out. If you could kindly provide me a phone number to reach you, I will give you a call.\n\nBest wishes.\n\n" +
-        "Example 2 input: \"Hi Dylan thanks for your patience while I looked over this yes so if you're using the default saw optimizer then that should by default include perfect graining so you shouldn't really need to use the cut right template pattern names but if you really feel like you have to then what you need to do is within the processing station settings you need to switch from microvellum sawing optimizer to the cut right ASCII option thereafter you should be able to drag across the template patterns you wish\"\n" +
-        "Example 2 output:\n" +
-        "Hi Dylan,\n\nThanks for your patience while I looked over this. Yes, if you're using the default saw optimizer, that should by default include perfect graining, so you shouldn't really need to use the Cut Right template pattern names.\n\nBut if you really feel like you have to, within the processing station settings you need to switch from the Microvellum sawing optimizer to the Cut Right ASCII option.\n\nThereafter, you should be able to drag across the template patterns you wish.\n\n" +
-        "Output ONLY the cleaned text, including the blank lines described above. Do NOT write anything before or after it. Do NOT explain what you changed.";
+    // The instruction sent with every cleanup. Editable in Settings; the worked
+    // examples that go with it live in CleanupPrompt and are not user-editable,
+    // because they are what stops a small local model narrating instead of
+    // answering.
+    public string PolishPrompt { get; set; } = CleanupPrompt.DefaultSystemPrompt;
 
     public static readonly string MediaDir = Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.Windows), "Media");
@@ -225,6 +216,26 @@ class AppSettings
     // Settings must survive an abrupt exit. A half-written file used to parse as
     // nothing and silently reset EVERY preference back to defaults — including
     // Cloud/Offline — with no trace that it had happened.
+    /// <summary>
+    /// Brings a settings file written by an older build up to date.
+    ///
+    /// Only the shipped prompt is replaced, never one the user has written: the old
+    /// default is recognised by its worked-example markers. That prompt made the
+    /// local model narrate its reasoning instead of answering, so leaving an existing
+    /// install on it would mean cleanup kept being discarded - respecting a setting
+    /// the user never chose, at the cost of the feature not working.
+    /// </summary>
+    private static AppSettings Migrate(AppSettings s)
+    {
+        if (s.PolishPrompt is not null
+            && CleanupPrompt.LegacyPromptMarkers.Any(m => s.PolishPrompt.Contains(m)))
+        {
+            Log.Write("SETTINGS-MIGRATED", "replaced the old cleanup prompt with the current default");
+            s.PolishPrompt = CleanupPrompt.DefaultSystemPrompt;
+        }
+        return s;
+    }
+
     public static AppSettings Load()
     {
         foreach (var p in new[] { SettingsPath, SettingsPathAlt })
@@ -233,7 +244,7 @@ class AppSettings
             try
             {
                 var loaded = JsonSerializer.Deserialize<AppSettings>(File.ReadAllText(p));
-                if (loaded is not null) return loaded;
+                if (loaded is not null) return Migrate(loaded);
             }
             catch (Exception ex)
             {
@@ -1110,6 +1121,35 @@ sealed class TrayApp : ApplicationContext
     // sounding, plus the chime's decay tail.
     private const double START_CHIME_MARGIN_SEC = 0.25;
 
+    // How far into the silence timeout to start transcribing speculatively, as a
+    // fraction of that timeout.
+    //
+    // The trade-off is one of wasted work against saved waiting. Start at the first
+    // hint of a pause and almost every mid-sentence breath triggers a transcription
+    // and a cleanup that are then discarded - on the cloud path that is quota, and
+    // this project has tripped a 429 before. Start too late and there is not enough
+    // of the window left to hide the work in.
+    //
+    // 0.55 leaves nearly half the timeout as head start (1.65s of a 3s setting) while
+    // requiring a pause long enough to be unusual mid-sentence.
+    private const double SPECULATIVE_AT_FRACTION = 0.55;
+
+    // Below this there is no window worth exploiting, and auto-stop off (0) means
+    // there is no pause to speculate into at all.
+    private const double SPECULATIVE_MIN_WINDOW_SEC = 1.5;
+
+    // Pause between putting text on the clipboard and sending Ctrl+V. The target
+    // window reads the clipboard when it receives the keystroke, and on a cold
+    // clipboard that can arrive before the data is available. 150ms was a guess
+    // carried from the first version; 40ms is still several times the observed
+    // Clipboard.SetText round trip and saves 110ms from every single dictation.
+    private const int CLIPBOARD_SETTLE_MS = 40;
+
+    private static double SpeculativeAfterSeconds(int idleStopSec) =>
+        idleStopSec < SPECULATIVE_MIN_WINDOW_SEC
+            ? double.MaxValue                      // never
+            : idleStopSec * SPECULATIVE_AT_FRACTION;
+
     private const string TRAY_TEXT_IDLE = "Voice Dictation — click or Win+\\ to dictate";
     private const string TRAY_TEXT_ACTIVE = "Voice Dictation — recording (click to stop)";
 
@@ -1421,6 +1461,17 @@ sealed class TrayApp : ApplicationContext
         PlaySound(_settings.SoundStartPath);
         _overlay.ShowOverlay("\U0001F3A4 Listening...");
 
+        // Warm the local model's prompt cache while the user is still speaking. There
+        // are seconds of speech before any cleanup is wanted, and a cold server costs
+        // ~465ms on the first request - see LocalLlm.PrimeInBackground. Discovery is
+        // cached and cheap, this does not block, and it is a no-op when the server has
+        // already been primed or there is none.
+        if (_settings.OfflineMode)
+        {
+            try { LocalLlm.PrimeInBackground(LocalLlm.Discover(), _settings.PolishPrompt); }
+            catch { }
+        }
+
         // 0 disables auto-stop entirely (end it with a click or the hotkey).
         int idleStopSec = Math.Max(0, _settings.SilenceTimeoutSec);
         Log.Write("MODE", (_manualStopOnly ? "click-started" : "hotkey-started")
@@ -1450,6 +1501,7 @@ sealed class TrayApp : ApplicationContext
         bool offlineAbort = false;
         long previewAudioBytes = 0;
         var started = DateTime.UtcNow;
+        SpeculativeTail speculative = null;
 
         while (!rec.IsFinished)
         {
@@ -1488,6 +1540,34 @@ sealed class TrayApp : ApplicationContext
                 bool wordsIdle = idle.HasWordSignal && !previewInFlight
                                  && idle.SecondsSinceNewWords >= idleStopSec;
                 bool soundIdle = !idle.HasWordSignal && rec.SilenceSeconds >= idleStopSec;
+
+                // Start the real work BEFORE the recorder stops.
+                //
+                // The app is about to sit through the rest of the silence timeout doing
+                // nothing, then transcribe and clean up while the user waits. Those two
+                // costs can overlap: once the user has been quiet for a while, the
+                // audio is almost certainly complete, so transcription and cleanup can
+                // run against it now and be finished by the time auto-stop fires.
+                //
+                // If the user turns out to have been mid-pause, the result is thrown
+                // away and the normal path runs - correctness never depends on the
+                // guess being right.
+                if (speculative is null && !previewInFlight
+                    && idle.HasWordSignal
+                    && idle.SecondsSinceNewWords >= SpeculativeAfterSeconds(idleStopSec))
+                {
+                    speculative = new SpeculativeTail
+                    {
+                        WordCount = idle.WordCount,
+                        Bytes = rec.TotalBytesWritten,
+                        At = DateTime.UtcNow,
+                    };
+                    var snapshot = rec.GetCurrentWav();
+                    Log.Write("SPECULATIVE-START",
+                        $"{idle.SecondsSinceNewWords:0.0}s quiet of {idleStopSec}s, "
+                        + $"{idle.WordCount} words, {snapshot.Length} wav bytes");
+                    speculative.Work = RunTail(snapshot);
+                }
 
                 if (wordsIdle || soundIdle)
                 {
@@ -1614,10 +1694,46 @@ sealed class TrayApp : ApplicationContext
 
         _overlay.SetStatus("\U0001F50D Transcribing...");
 
-        string raw;
-        try { raw = await Transcribe(finalWav); }
-        catch (Exception ex)
+        // Was the early start still a faithful transcription of everything said?
+        //
+        // Two independent checks, because each covers the other's blind spot. The word
+        // count comes from the live preview, which is accurate but can lag on a long
+        // clip where previews are backed off. The silence figure comes from audio
+        // energy, which is immediate but is defeated by a noisy room. Requiring both
+        // means a resumed sentence has to evade two different detectors to be lost.
+        TailResult tail = null;
+        if (speculative is not null)
         {
+            double sinceSnapshot = (DateTime.UtcNow - speculative.At).TotalSeconds;
+            bool noNewWords = idle.WordCount == speculative.WordCount;
+            bool noNewSound = rec.SilenceSeconds >= sinceSnapshot;
+
+            if (noNewWords && noNewSound)
+            {
+                var wait = System.Diagnostics.Stopwatch.StartNew();
+                tail = await speculative.Work;
+                wait.Stop();
+                Log.Write("SPECULATIVE-USED",
+                    $"saved the wait; {wait.ElapsedMilliseconds}ms still outstanding at auto-stop");
+            }
+            else
+            {
+                Log.Write("SPECULATIVE-DISCARDED",
+                    $"{(noNewWords ? "" : "new words ")}{(noNewSound ? "" : "new sound ")}"
+                    + $"after snapshot - transcribing the full recording instead");
+                // Let the discarded work finish and fall away rather than abandoning a
+                // half-written HTTP request or a model mid-inference.
+                _ = speculative.Work.ContinueWith(t => _ = t.Exception,
+                                                  TaskScheduler.Default);
+            }
+        }
+
+        if (tail is null) tail = await RunTail(finalWav);
+
+        string raw = tail.Raw;
+        if (tail.Error is not null)
+        {
+            var ex = tail.Error;
             // Do NOT fall back to the live preview. It is a snapshot taken partway
             // through, so it is missing everything said after it — pasting it is
             // indistinguishable from a successful dictation that quietly lost its
@@ -1639,36 +1755,16 @@ sealed class TrayApp : ApplicationContext
             await Task.Delay(1500); _overlay.HideOverlay(); return;
         }
 
-        _overlay.SetText(PreviewText(raw));
-        _overlay.SetStatus("\u2728 Cleaning up before pasting...");
-
         Log.Write("PREVIEW-COST",
             $"{previewAudioBytes / (AudioRecorder.SAMPLE_RATE * 2):0} audio-seconds sent for "
             + $"{finalWav.Length / (AudioRecorder.SAMPLE_RATE * 2):0}s of speech");
         Log.Write("RAW", JsonSerializer.Serialize(raw));
 
-        string polished = "";
-        try
-        {
-            polished = await Polish(raw);
-            Log.Write("POLISHED", JsonSerializer.Serialize(polished));
-        }
-        catch (Exception ex)
-        {
-            Log.Write("POLISH-FAILED", ex.GetType().Name + ": " + ex.Message);
-            PlaySound(_settings.SoundErrorPath);
-        }
-
-        string output = !string.IsNullOrWhiteSpace(polished) ? polished : raw;
-        try
-        {
-            output = MessageFormatter.EnforceMessageStructure(output);
-            Log.Write("FORMATTED", JsonSerializer.Serialize(output));
-        }
-        catch (Exception ex)
-        {
-            Log.Write("FORMAT-FAILED", ex.GetType().Name + ": " + ex.Message);
-        }
+        // Cleanup and formatting already happened inside RunTail. On the speculative
+        // path they finished while the app was still waiting out the silence, so there
+        // is nothing left to do here but paste.
+        string output = tail.Output;
+        Log.Write("FORMATTED", JsonSerializer.Serialize(output));
         _overlay.SetText(output);
         _overlay.SetStatus("\u2705 Done!");
 
@@ -1677,13 +1773,57 @@ sealed class TrayApp : ApplicationContext
         sta.SetApartmentState(ApartmentState.STA); sta.Start();
         await tcs.Task;
 
-        await Task.Delay(150);
+        await Task.Delay(CLIPBOARD_SETTLE_MS);
         Log.Write("PASTE (Ctrl+V)");
         SendCtrlV();
         PlayDoneOnce();
         await Task.Delay(2000);
         _overlay.HideOverlay();
         Log.Write("=== CYCLE END ===");
+    }
+
+    // Everything that happens between "the audio is final" and "the text is ready to
+    // paste": transcribe, clean up, format. Pulled out of RunPipeline so the identical
+    // work can be started EARLY, during the silence the app is already waiting through
+    // (see SpeculativeTail), instead of only after the recorder stops.
+    private sealed class TailResult
+    {
+        public string Raw;
+        public string Output;        // cleaned and formatted, ready for the clipboard
+        public Exception Error;      // transcription failed outright
+        public bool NoText;          // transcription succeeded but returned nothing
+    }
+
+    private async Task<TailResult> RunTail(byte[] wav)
+    {
+        var r = new TailResult();
+
+        try { r.Raw = await Transcribe(wav); }
+        catch (Exception ex) { r.Error = ex; return r; }
+
+        if (string.IsNullOrWhiteSpace(r.Raw)) { r.NoText = true; return r; }
+
+        string polished = "";
+        try { polished = await Polish(r.Raw); }
+        catch (Exception ex) { Log.Write("POLISH-FAILED", ex.GetType().Name + ": " + ex.Message); }
+
+        var output = !string.IsNullOrWhiteSpace(polished) ? polished : r.Raw;
+        try { output = MessageFormatter.EnforceMessageStructure(output); }
+        catch (Exception ex) { Log.Write("FORMAT-FAILED", ex.GetType().Name + ": " + ex.Message); }
+
+        r.Output = output;
+        return r;
+    }
+
+    // A tail started before the recording stopped, plus what the recording looked like
+    // at the moment it was snapshotted - enough to decide afterwards whether it is
+    // still a faithful transcription of everything the user said.
+    private sealed class SpeculativeTail
+    {
+        public Task<TailResult> Work;
+        public int WordCount;        // words the live preview had seen
+        public int Bytes;            // audio captured at snapshot
+        public DateTime At;
     }
 
     // Run the same deterministic formatter used on the final output over the in-progress
@@ -1759,11 +1899,11 @@ sealed class TrayApp : ApplicationContext
         var body = new
         {
             model = CHAT_MODEL,
-            messages = new object[]
-            {
-                new { role = "system", content = systemPrompt },
-                new { role = "user", content = text }
-            },
+            // The same worked examples as the local path. The cloud model does not
+            // narrate the way a 4B model does, but sharing the examples keeps the two
+            // paths producing the same layout - otherwise switching between cloud and
+            // offline silently changes how a message is broken into paragraphs.
+            messages = CleanupPrompt.BuildMessages(systemPrompt, text),
             temperature = 0.15, max_tokens = 8192
         };
 
@@ -1799,37 +1939,74 @@ sealed class TrayApp : ApplicationContext
             return text;
         }
 
-        // Sent plain, with the same prompt as the cloud path. Measured against
-        // gemma-4-E4B on a local llama-server:
-        //   - The worked examples in PolishPrompt are load-bearing here. Without
-        //     them a 4B model narrates its reasoning ("Here's a thinking process…")
-        //     and buries the answer. With them it emits the cleaned text directly.
-        //   - A json_schema response_format returns in ~1s instead of ~6s, but the
-        //     grammar constraint leaves no room to work and the model echoes the
-        //     input back unchanged. Faster and useless.
-        //   - An assistant prefill does not continue here; llama-server restarts the
-        //     turn, giving "HiHi Mark,".
+        // Cleaned in pieces, not whole. Past roughly 300 characters this model stops
+        // answering and starts narrating a plan instead, which the guard below then
+        // discards — so the user gets the raw transcript and no layout at all. See
+        // MessageFormatter.SplitForCleanup for the measurements.
+        //
+        // Each piece is sent and judged on its own, so one bad piece costs a sentence
+        // rather than the whole dictation. llama.cpp caches the shared prompt prefix,
+        // so the worked examples are paid for once however many pieces there are.
+        var chunks = MessageFormatter.SplitForCleanup(text);
+        if (chunks.Count == 0) return text;
+
+        Log.Write("LOCAL-LLM", $"using {endpoint.Source} on {endpoint.BaseAddress} "
+            + $"model={endpoint.ModelName}, {text.Length} chars in {chunks.Count} chunk(s)");
+
+        var total = System.Diagnostics.Stopwatch.StartNew();
+        var cleaned = new System.Collections.Generic.List<string>(chunks.Count);
+        int accepted = 0;
+
+        foreach (var chunk in chunks)
+        {
+            var ok = await CleanOneChunk(endpoint, systemPrompt, chunk);
+            if (ok != null) accepted++;
+            cleaned.Add(ok ?? chunk);
+        }
+
+        total.Stop();
+        Log.Write(accepted == chunks.Count ? "LOCAL-LLM-OK" : "LOCAL-LLM-PARTIAL",
+            $"{total.ElapsedMilliseconds}ms, {accepted}/{chunks.Count} chunk(s) accepted");
+
+        // Joined with a blank line: a chunk boundary is a sentence boundary the model
+        // was not allowed to smooth over, which is also where a paragraph break is
+        // most defensible. EnforceMessageStructure respects breaks that are already
+        // there and re-splits anything still too dense.
+        return string.Join("\n\n", cleaned);
+    }
+
+    // One piece of a transcript, sent and verified. Returns null if the reply was not
+    // a plausible cleanup, leaving the caller to keep that piece's raw text.
+    //
+    // Measured against gemma-4-E4B on a local llama-server:
+    //   - The worked examples in PolishPrompt are load-bearing here. Without
+    //     them a 4B model narrates its reasoning ("Here's a thinking process…")
+    //     and buries the answer. With them it emits the cleaned text directly.
+    //   - A json_schema response_format returns in ~1s instead of ~6s, but the
+    //     grammar constraint leaves no room to work and the model echoes the
+    //     input back unchanged. Faster and useless.
+    //   - An assistant prefill does not continue here; llama-server restarts the
+    //     turn, giving "HiHi Mark,".
+    private static async Task<string> CleanOneChunk(LocalEndpoint endpoint, string systemPrompt, string chunk)
+    {
         // Budget the reply to roughly the size of the input. A cleanup is a lightly
         // edited version of what it was given, so anything much longer is the model
         // narrating — and generating those tokens is pure latency, since the
         // plausibility check below throws the reply away anyway. One measured cycle
         // spent 8.6s producing 1548 characters from an input of 78, all discarded.
-        int approxInputTokens = Math.Max(16, text.Length / 3);
+        int approxInputTokens = Math.Max(16, chunk.Length / 3);
         int maxTokens = Math.Clamp((int)(approxInputTokens * 1.8) + 64, 96, 1200);
-
-        Log.Write("LOCAL-LLM", $"using {endpoint.Source} on {endpoint.BaseAddress} "
-            + $"model={endpoint.ModelName} max_tokens={maxTokens}");
 
         var sw = System.Diagnostics.Stopwatch.StartNew();
         string reply;
         try
         {
-            reply = await LocalLlm.Complete(endpoint, systemPrompt, text, 0.15, maxTokens);
+            reply = await LocalLlm.Complete(endpoint, systemPrompt, chunk, 0.15, maxTokens);
         }
         catch (Exception ex)
         {
-            Log.Write("LOCAL-LLM-FAILED", $"{ex.GetType().Name}: {ex.Message} - keeping raw transcript");
-            return text;
+            Log.Write("LOCAL-LLM-FAILED", $"{ex.GetType().Name}: {ex.Message} - keeping raw text");
+            return null;
         }
         sw.Stop();
 
@@ -1837,15 +2014,17 @@ sealed class TrayApp : ApplicationContext
         // transcript: Whisper has already punctuated it and the formatter will give it
         // structure, so rejecting a bad reply costs almost nothing.
         var candidate = MessageFormatter.StripTrailingCommentary(reply);
-        if (!MessageFormatter.IsPlausibleCleanup(text, candidate))
-        {
-            Log.Write("LOCAL-LLM-REJECTED",
-                $"{sw.ElapsedMilliseconds}ms, {candidate.Length} chars from {text.Length} - keeping raw transcript");
-            return text;
-        }
+        if (MessageFormatter.IsPlausibleCleanup(chunk, candidate)) return candidate;
 
-        Log.Write("LOCAL-LLM-OK", $"{sw.ElapsedMilliseconds}ms");
-        return candidate;
+        // Log what it actually said, not just how long it was. A rejection recorded as
+        // a character count told us nothing and cost a separate repro harness to
+        // diagnose; one line of the reply names the failure mode on sight.
+        var firstLine = (candidate ?? "").Split('\n').FirstOrDefault()?.Trim() ?? "";
+        if (firstLine.Length > 90) firstLine = firstLine.Substring(0, 90) + "…";
+        Log.Write("LOCAL-LLM-REJECTED",
+            $"{sw.ElapsedMilliseconds}ms, {candidate?.Length ?? 0} chars from {chunk.Length} "
+            + $"- keeping raw text. Reply began: \"{firstLine}\"");
+        return null;
     }
 
     private static string LoadApiKey()

@@ -41,6 +41,12 @@ internal static class MessageFormatter
         if (string.IsNullOrWhiteSpace(reply)) return false;
         if (string.IsNullOrWhiteSpace(original)) return true;
 
+        // A model that starts explaining itself has not produced a cleanup, however
+        // plausible the word counts turn out to be. These markers are what the local
+        // model actually emitted when it was narrating: "The user wants me to clean up
+        // a dictation transcript. 1. **Identify Greeting/Sign-off:** ...".
+        if (LooksLikeReasoning(reply)) return false;
+
         var originalWords = ContentWords(original);
         var replyWords = ContentWords(reply);
         if (originalWords.Count == 0) return true;
@@ -116,6 +122,40 @@ internal static class MessageFormatter
         }
 
         return string.Join("\n", lines).TrimEnd();
+    }
+
+    // Openings a model uses when it is talking ABOUT the task rather than doing it.
+    // Matched only at the very start, so a dictation that happens to contain the
+    // words is unaffected.
+    // Every entry must be unambiguously ABOUT the task. An earlier version included
+    // "first, i" and "step 1", which the suite immediately caught rejecting ordinary
+    // dictation — "First, I went to the shop" and "Step 1 of the install is done".
+    // A false positive here silently discards a good cleanup, so the bar is that the
+    // phrase cannot plausibly begin a dictated message.
+    internal static readonly string[] ReasoningOpenings =
+    {
+        "the user wants", "the user is asking", "the user has provided",
+        "okay, so the user", "here's my thinking", "here is my thinking",
+        "thinking process", "my thinking process",
+        "let me analyse this transcript", "let me analyze this transcript",
+    };
+
+    /// <summary>True when the reply is the model narrating rather than answering.</summary>
+    internal static bool LooksLikeReasoning(string reply)
+    {
+        var head = reply.TrimStart();
+        if (head.Length == 0) return false;
+
+        var lower = head.ToLowerInvariant();
+        if (ReasoningOpenings.Any(o => lower.StartsWith(o, StringComparison.Ordinal)))
+            return true;
+
+        // Markdown structure is never dictation: bold headings and numbered analysis
+        // steps only appear when the model is working through the instructions.
+        if (Regex.IsMatch(head, @"^\s*\d+\.\s+\*\*")) return true;
+        if (head.StartsWith("**", StringComparison.Ordinal)) return true;
+
+        return false;
     }
 
     // Words that can follow a salutation but are not names, so must not be capitalised.
@@ -268,6 +308,69 @@ internal static class MessageFormatter
         if (signOffLine != null) result.Add(signOffLine);
 
         return result.Count > 0 ? string.Join("\n\n", result) : text;
+    }
+
+    // Split a transcript into pieces small enough for the local cleanup model.
+    //
+    // Measured on gemma-4-E4B via llama-server, temperature 0, same prompt and
+    // examples throughout:
+    //
+    //   155 chars (1 sentence)    349ms   clean
+    //   275 chars (2 sentences)   347ms   clean
+    //   429 chars (3 sentences)  2360ms   "The user wants me to... Plan: 1." - rejected
+    //
+    // The cliff is sharp and it is not about length as such: two sentences cost the
+    // same as one. Past roughly 300 characters the model decides the job needs
+    // thinking, narrates a plan, and never reaches an answer. No prompt wording
+    // prevented it - a one-line instruction, no instruction at all, and the
+    // instruction repeated in the final turn were all tried, and all narrated on the
+    // 429-character input.
+    //
+    // Staying under the cliff is therefore the control. It is cheap: llama.cpp caches
+    // the shared prompt prefix, so the worked examples are processed once and each
+    // extra piece costs only its own tokens. The same message that failed whole came
+    // back clean as three pieces in 1203ms total. A piece that is rejected also falls
+    // back to its own raw sentences rather than discarding the entire dictation.
+    internal const int CleanupChunkChars = 280;
+
+    internal static List<string> SplitForCleanup(string text, int maxChars = CleanupChunkChars)
+    {
+        var sentences = Regex.Split(text ?? "", @"(?<!\b[A-Za-z]\.)(?<=[.!?])\s+")
+            .Select(s => s.Trim())
+            .Where(s => s.Length > 0)
+            .ToList();
+
+        if (sentences.Count == 0) return new List<string>();
+
+        var chunks = new List<string>();
+        var current = new List<string>();
+
+        // Pack greedily: fill each chunk as full as the budget allows, so the model
+        // keeps as much surrounding context as it can and the number of round trips
+        // stays at the minimum. The guard is on the length the chunk WOULD reach, not
+        // the length it has already reached - overshooting is the failure this exists
+        // to prevent.
+        int currentLength = 0;
+        foreach (var sentence in sentences)
+        {
+            // +1 for the space that will join it. Only break when something is already
+            // gathered: flushing an empty `current` would emit a blank chunk, and a
+            // single sentence longer than the budget has nowhere smaller to go, so it
+            // travels alone and is allowed to exceed it.
+            int wouldBe = currentLength == 0 ? sentence.Length : currentLength + 1 + sentence.Length;
+            if (current.Count > 0 && wouldBe > maxChars)
+            {
+                chunks.Add(string.Join(" ", current));
+                current.Clear();
+                currentLength = 0;
+            }
+
+            current.Add(sentence);
+            currentLength = currentLength == 0 ? sentence.Length : currentLength + 1 + sentence.Length;
+        }
+
+        if (current.Count > 0) chunks.Add(string.Join(" ", current));
+        return chunks;
     }
 
     // Breaks one dense block into paragraphs of at most 3 sentences, starting a new

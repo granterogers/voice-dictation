@@ -153,12 +153,61 @@ internal static class LocalLlm
         catch { return false; }
     }
 
+    private static int _primedPid = -1;
+
+    /// <summary>
+    /// Process the worked examples once, in the background, so the first real
+    /// dictation does not pay for them.
+    ///
+    /// llama.cpp caches the prompt prefix, which is what makes cleaning a transcript
+    /// in several pieces cheap - but the cache is per-process and starts empty.
+    /// Measured on the same 124-character request: 987ms on a freshly started server
+    /// against 522ms once warm. Global Autocorrect restarts often enough that this is
+    /// the common case rather than the rare one - its port changed three times in a
+    /// single afternoon - so the first dictation after a restart was reliably the
+    /// slowest one.
+    ///
+    /// max_tokens=1 is enough: the cost being avoided is reading the prefix, not
+    /// generating a reply. Failures are ignored by design; this is an optimisation,
+    /// and a server that cannot answer it will be caught by IsReady anyway.
+    /// </summary>
+    public static void PrimeInBackground(LocalEndpoint ep, string systemPrompt)
+    {
+        if (ep is null || ep.Pid == _primedPid) return;
+        _primedPid = ep.Pid;
+
+        _ = Task.Run(async () =>
+        {
+            var sw = Stopwatch.StartNew();
+            try
+            {
+                await Complete(ep, systemPrompt, "ok", 0, 1).ConfigureAwait(false);
+                Log.Write("LOCAL-LLM-PRIMED", $"{sw.ElapsedMilliseconds}ms, pid {ep.Pid}");
+            }
+            catch (Exception ex)
+            {
+                Log.Write("LOCAL-LLM-PRIME-FAILED", $"{ex.GetType().Name}: {ex.Message}");
+            }
+        });
+    }
+
     /// <summary>
     /// Chat completion against the local server. Same request shape as the cloud
     /// path, so the calling code does not care which one it got.
     /// </summary>
-    public static async Task<string> Complete(
+    public static Task<string> Complete(
         LocalEndpoint ep, string systemPrompt, string userText,
+        double temperature, int maxTokens, CancellationToken ct = default)
+        => Complete(ep, CleanupPrompt.BuildMessages(systemPrompt, userText),
+                    temperature, maxTokens, ct);
+
+    /// <summary>
+    /// As above, but with the full message array supplied - the worked examples are
+    /// sent as real conversation turns, which is what stops a small instruct model
+    /// narrating its reasoning instead of answering (see CleanupPrompt).
+    /// </summary>
+    public static async Task<string> Complete(
+        LocalEndpoint ep, object[] messages,
         double temperature, int maxTokens, CancellationToken ct = default)
     {
         using var http = new HttpClient { BaseAddress = ep.BaseAddress, Timeout = TimeSpan.FromSeconds(120) };
@@ -170,11 +219,7 @@ internal static class LocalLlm
             // llama-server serves whatever model it was launched with; the name is
             // accepted and ignored, so send the real one for readable logs.
             model = ep.ModelName,
-            messages = new object[]
-            {
-                new { role = "system", content = systemPrompt },
-                new { role = "user", content = userText }
-            },
+            messages,
             temperature,
             max_tokens = maxTokens,
             stream = false,
