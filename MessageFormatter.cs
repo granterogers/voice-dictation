@@ -166,6 +166,27 @@ internal static class MessageFormatter
         "but", "so", "however", "then", "also", "thereafter", "additionally", "meanwhile"
     };
 
+    // Capitalised words that are not names. Without these, "Right, Monday. We can ship
+    // then." reads as an address to someone called Monday.
+    internal static readonly string[] CalendarWords =
+    {
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
+        "january", "february", "march", "april", "may", "june", "july",
+        "august", "september", "october", "november", "december",
+        "today", "tomorrow", "yesterday", "tonight",
+    };
+
+    // Phrases that close a message. In dictation these run straight on from the body
+    // - "...as per your request. Do let me know if I can help" - and belong in their
+    // own paragraph, which is where a written message would put them. Matched on the
+    // opening of a sentence, longest first so "do let me know" wins over "let me know".
+    internal static readonly string[] ClosingOpeners =
+    {
+        "please let me know", "do let me know", "let me know",
+        "if you have any questions", "any questions",
+        "hope that helps", "hope this helps",
+    };
+
     // Deterministic typography cleanup. The AI pass is inconsistent about spacing and
     // capitalization no matter how the prompt is worded (see HANDOVER.md s8), so these
     // fixes are applied in code rather than asked for.
@@ -239,6 +260,12 @@ internal static class MessageFormatter
             return "";
         });
 
+        // Whisper marks a change of speaker with ">>" and sometimes opens a clip with
+        // it. It is not something the user said, and it reached the clipboard intact:
+        // ">> Right, Justin. We have now adjusted...". Only stripped at the very start
+        // of the text or of a line, so a genuine quoted ">" in dictation survives.
+        cleaned = Regex.Replace(cleaned, @"(?m)^\s*>{1,2}\s*", "");
+
         // Removing a token mid-sentence leaves a double space or a space before a
         // comma, which NormalizeTypography would otherwise have to guess at.
         cleaned = Regex.Replace(cleaned, @"[ \t]{2,}", " ");
@@ -253,8 +280,31 @@ internal static class MessageFormatter
         if (text.Length == 0) return text;
 
         string greetingLine = null;
+
+        // An opening address with no greeting word in it: "Right, Justin." or
+        // "Okay, Sarah." Dictation produces these constantly and they were landing
+        // glued to the first sentence, because the greeting rule below needs a
+        // salutation word and there isn't one.
+        //
+        // The trap is "Right, Monday is fine" - a capitalised word after a marker is
+        // not necessarily a name. Two guards: the name must be followed by a SENTENCE
+        // END (so "Monday is fine" fails on the lower-case "is"), and days and months
+        // are excluded outright, since "Right, Monday. We can ship then." would
+        // otherwise pass both tests.
+        var addressMatch = Regex.Match(text,
+            @"^(Right|Okay|OK|Alright|Morning|Afternoon|Evening|Yeah|Yes|So|Well)\s*,\s*"
+            + @"([A-Z][a-z'-]{1,20})\s*[,.!]\s+(?=[A-Z])");
+        if (addressMatch.Success
+            && !CalendarWords.Contains(addressMatch.Groups[2].Value, StringComparer.OrdinalIgnoreCase))
+        {
+            var marker = addressMatch.Groups[1].Value;
+            var name = addressMatch.Groups[2].Value;
+            greetingLine = $"{char.ToUpper(marker[0])}{marker.Substring(1).ToLower()}, {name},";
+            text = text.Substring(addressMatch.Length).TrimStart();
+        }
+
         var greetingMatch = Regex.Match(text, @"^(Hi|Hey|Hello|Dear|Greetings)\s+([A-Za-z][A-Za-z'-]{0,30})\s*[,.!]?\s*", RegexOptions.IgnoreCase);
-        if (greetingMatch.Success)
+        if (greetingLine is null && greetingMatch.Success)
         {
             var salutation = greetingMatch.Groups[1].Value;
             var name = greetingMatch.Groups[2].Value;
@@ -276,7 +326,13 @@ internal static class MessageFormatter
         // ("Thanks, Grant") — dictation produces both — so the separator is [,\s]+.
         // Group 1 is still required to equal a known sign-off phrase exactly, which is
         // what stops "Thanks for looking at the drawings" being treated as a sign-off.
-        var tailMatch = Regex.Match(text, @"(?:^|(?<=[.!?])\s+|\n)\s*([A-Za-z][A-Za-z ]*?)[,.!]?(?:[,\s]+([A-Z][A-Za-z'-]{1,20}(?: [A-Z][A-Za-z'-]{1,20})?))?\s*[.!]?\s*$");
+        //
+        // A COMMA also counts as the boundary before the sign-off. Speech runs the two
+        // together — "...if I can help with anything else, best wishes." — and
+        // requiring a full stop meant the sign-off only got its own line when the
+        // cleanup model happened to insert one first. Layout must not depend on that:
+        // with no model running, or a rejected reply, the message came out in a block.
+        var tailMatch = Regex.Match(text, @"(?:^|(?<=[.!?,])\s+|\n)\s*([A-Za-z][A-Za-z ]*?)[,.!]?(?:[,\s]+([A-Z][A-Za-z'-]{1,20}(?: [A-Z][A-Za-z'-]{1,20})?))?\s*[.!]?\s*$");
         if (tailMatch.Success)
         {
             var candidate = tailMatch.Groups[1].Value.Trim();
@@ -287,6 +343,10 @@ internal static class MessageFormatter
                 var name = tailMatch.Groups[2].Success ? tailMatch.Groups[2].Value.Trim() : "";
                 signOffLine = name.Length > 0 ? $"{head},\n{name}" : $"{head}.";
                 text = text.Substring(0, tailMatch.Index).TrimEnd();
+                // Cutting at a comma leaves the body ending "...anything else," which
+                // then reads as a sentence that was chopped. Close it properly.
+                if (text.EndsWith(",", StringComparison.Ordinal))
+                    text = text.Substring(0, text.Length - 1).TrimEnd() + ".";
                 break;
             }
         }
@@ -389,7 +449,9 @@ internal static class MessageFormatter
             var sentence = raw.Trim();
             var firstWord = Regex.Match(sentence, @"^[A-Za-z]+").Value;
             bool startsTransition = TransitionWords.Contains(firstWord, StringComparer.OrdinalIgnoreCase);
-            if (current.Count > 0 && (startsTransition || current.Count >= 3))
+            bool startsClosing = ClosingOpeners.Any(p =>
+                sentence.StartsWith(p, StringComparison.OrdinalIgnoreCase));
+            if (current.Count > 0 && (startsTransition || startsClosing || current.Count >= 3))
             {
                 paragraphs.Add(string.Join(" ", current));
                 current.Clear();
