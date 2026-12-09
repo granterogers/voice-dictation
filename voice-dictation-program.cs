@@ -991,7 +991,18 @@ sealed class AudioRecorder : IDisposable
     }
 
     public void Start() { _startTime = DateTime.UtcNow; _capture.StartRecording(); }
-    public void StopNow() { try { _capture.StopRecording(); } catch { } }
+
+    // When capture actually stopped. Everything after this moment is wait the user
+    // sits through watching nothing happen, which is the number worth tracking -
+    // measuring from the start of the cycle would mostly measure how long they spoke.
+    // Set once: a second StopNow (cancel racing auto-stop) must not move the anchor.
+    public DateTime? StoppedAt { get; private set; }
+
+    public void StopNow()
+    {
+        StoppedAt ??= DateTime.UtcNow;
+        try { _capture.StopRecording(); } catch { }
+    }
     public void WaitUntilDone() => _done.Wait();
 
     public byte[] GetCurrentWav() { lock (_lock) { _writer.Flush(); return SilenceLeadIn(_ms.ToArray()); } }
@@ -1702,6 +1713,7 @@ sealed class TrayApp : ApplicationContext
         // energy, which is immediate but is defeated by a noisy room. Requiring both
         // means a resumed sentence has to evade two different detectors to be lost.
         TailResult tail = null;
+        bool usedSpeculative = false;
         if (speculative is not null)
         {
             double sinceSnapshot = (DateTime.UtcNow - speculative.At).TotalSeconds;
@@ -1713,6 +1725,7 @@ sealed class TrayApp : ApplicationContext
                 var wait = System.Diagnostics.Stopwatch.StartNew();
                 tail = await speculative.Work;
                 wait.Stop();
+                usedSpeculative = true;
                 Log.Write("SPECULATIVE-USED",
                     $"saved the wait; {wait.ElapsedMilliseconds}ms still outstanding at auto-stop");
             }
@@ -1768,18 +1781,68 @@ sealed class TrayApp : ApplicationContext
         _overlay.SetText(output);
         _overlay.SetStatus("\u2705 Done!");
 
+        var clip = System.Diagnostics.Stopwatch.StartNew();
         var tcs = new TaskCompletionSource();
         var sta = new Thread(() => { Clipboard.SetText(output); tcs.SetResult(); });
         sta.SetApartmentState(ApartmentState.STA); sta.Start();
         await tcs.Task;
 
         await Task.Delay(CLIPBOARD_SETTLE_MS);
+        clip.Stop();
         Log.Write("PASTE (Ctrl+V)");
         SendCtrlV();
+
+        // One line per cycle, with the wait the user actually felt and a breakdown
+        // that names the slow stage. Words are included because the cost does not
+        // scale evenly with them: transcription is roughly linear in audio length,
+        // while cleanup steps up once the transcript crosses a chunk boundary.
+        // tools/timing-report.ps1 aggregates these by word count.
+        LogCycleTiming(rec, tail, output, usedSpeculative, clip.ElapsedMilliseconds);
         PlayDoneOnce();
         await Task.Delay(2000);
         _overlay.HideOverlay();
         Log.Write("=== CYCLE END ===");
+    }
+
+    // One structured line per dictation, written at the moment the text reaches the
+    // screen. Deliberately machine-readable (key=value, fixed order) so a run of them
+    // can be aggregated without re-parsing prose - tools/timing-report.ps1 does this
+    // and buckets by word count.
+    //
+    // "wait" is the headline: capture stopped to text pasted. It is what the user
+    // feels, and it excludes both how long they spoke and the silence timeout they
+    // chose. The stage figures beneath it sum to roughly the wait on the normal path;
+    // on the speculative path they were paid for BEFORE capture stopped, so the wait
+    // is small while the stages are not - which is the whole point of speculating,
+    // and why both numbers are reported rather than one.
+    private static void LogCycleTiming(
+        AudioRecorder rec, TailResult tail, string output, bool usedSpeculative, long clipboardMs)
+    {
+        try
+        {
+            long waitMs = rec?.StoppedAt is DateTime stopped
+                ? (long)(DateTime.UtcNow - stopped).TotalMilliseconds
+                : -1;
+
+            int words = string.IsNullOrWhiteSpace(output)
+                ? 0
+                : output.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length;
+
+            double audioSec = rec is null
+                ? 0
+                : rec.TotalBytesWritten / (double)(AudioRecorder.SAMPLE_RATE * 2);
+
+            Log.Write("TIMING",
+                $"wait={waitMs}ms words={words} audio={audioSec:0.0}s "
+                + $"transcribe={tail?.TranscribeMs ?? 0}ms polish={tail?.PolishMs ?? 0}ms "
+                + $"format={tail?.FormatMs ?? 0}ms clipboard={clipboardMs}ms "
+                + $"speculative={(usedSpeculative ? "used" : "no")}");
+        }
+        catch (Exception ex)
+        {
+            // Instrumentation must never break a dictation that otherwise succeeded.
+            Log.Write("TIMING-FAILED", ex.GetType().Name + ": " + ex.Message);
+        }
     }
 
     // Everything that happens between "the audio is final" and "the text is ready to
@@ -1792,24 +1855,37 @@ sealed class TrayApp : ApplicationContext
         public string Output;        // cleaned and formatted, ready for the clipboard
         public Exception Error;      // transcription failed outright
         public bool NoText;          // transcription succeeded but returned nothing
+
+        // Stage costs, so a slow cycle names its own culprit instead of needing a
+        // repro harness to find it. Measured inside RunTail because that is the only
+        // place that sees all three, speculative path included.
+        public long TranscribeMs;
+        public long PolishMs;
+        public long FormatMs;
     }
 
     private async Task<TailResult> RunTail(byte[] wav)
     {
         var r = new TailResult();
+        var sw = System.Diagnostics.Stopwatch.StartNew();
 
         try { r.Raw = await Transcribe(wav); }
         catch (Exception ex) { r.Error = ex; return r; }
+        finally { r.TranscribeMs = sw.ElapsedMilliseconds; }
 
         if (string.IsNullOrWhiteSpace(r.Raw)) { r.NoText = true; return r; }
 
         string polished = "";
+        sw.Restart();
         try { polished = await Polish(r.Raw); }
         catch (Exception ex) { Log.Write("POLISH-FAILED", ex.GetType().Name + ": " + ex.Message); }
+        r.PolishMs = sw.ElapsedMilliseconds;
 
         var output = !string.IsNullOrWhiteSpace(polished) ? polished : r.Raw;
+        sw.Restart();
         try { output = MessageFormatter.EnforceMessageStructure(output); }
         catch (Exception ex) { Log.Write("FORMAT-FAILED", ex.GetType().Name + ": " + ex.Message); }
+        r.FormatMs = sw.ElapsedMilliseconds;
 
         r.Output = output;
         return r;
