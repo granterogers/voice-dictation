@@ -84,10 +84,29 @@ internal static class LocalLlmHost
         if (Directory.Exists(ga)) yield return ga;
     }
 
+    // Models known to do this job well, best first. Matched on filename.
+    //
+    // Size is a poor proxy for fitness here and picking the smallest file twice led
+    // to the wrong model. Measured on this project's failure corpus:
+    //
+    //                      detect nonsense   narrates at 429 chars   keeps every word
+    //   Qwen3-4B-Instruct       7/8 @ 48ms            no                   yes
+    //   gemma-4-E4B             0/3                   yes                  yes
+    //
+    // The detection figure is why the preference exists at all. gemma-4-E4B answers
+    // "OK" to every broken transcript, which makes a sense check on it worthless;
+    // Qwen3-4B-Instruct-2507 is the non-thinking instruct variant and judges reliably
+    // in a single token. Neither model can REPAIR a mis-hearing - see SenseCheck.
+    private static readonly string[] PreferredModels =
+    {
+        "qwen3-4b-instruct",
+        "qwen3-4b",
+        "gemma-3-4b",
+    };
+
     /// <summary>
-    /// The smallest GGUF available. Smallest rather than best, because this server
-    /// only runs when the machine is not already hosting one — and a smaller model
-    /// loads faster and leaves room for Whisper.
+    /// The best GGUF available: a known-good model if one is installed, otherwise the
+    /// smallest, which at least loads quickly and leaves room for Whisper.
     /// </summary>
     public static string FindModel()
     {
@@ -98,7 +117,24 @@ internal static class LocalLlmHost
             all.AddRange(Directory.GetFiles(dir, "*.gguf").Select(f => new FileInfo(f))
                 .Where(f => f.Length > 100L * 1024 * 1024));
         }
+
+        foreach (var wanted in PreferredModels)
+        {
+            var hit = all.FirstOrDefault(f =>
+                f.Name.Replace("_", "-").Contains(wanted, StringComparison.OrdinalIgnoreCase));
+            if (hit is not null) return hit.FullName;
+        }
+
         return all.OrderBy(f => f.Length).FirstOrDefault()?.FullName;
+    }
+
+    /// <summary>True when the installed model is one we have measured for this job.</summary>
+    public static bool HasPreferredModel()
+    {
+        var m = FindModel();
+        if (m is null) return false;
+        var name = Path.GetFileName(m).Replace("_", "-");
+        return PreferredModels.Any(p => name.Contains(p, StringComparison.OrdinalIgnoreCase));
     }
 
     public static bool CanRunWithoutDownloading => FindServerBinary() is not null && FindModel() is not null;

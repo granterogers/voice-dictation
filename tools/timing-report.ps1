@@ -39,8 +39,10 @@ if (-not (Test-Path $Path)) {
     return
 }
 
+# sense=... is optional so logs written before the check existed still parse.
 $pattern = 'TIMING\s+\|\s+wait=(?<wait>-?\d+)ms\s+words=(?<words>\d+)\s+audio=(?<audio>[\d.]+)s\s+' +
            'transcribe=(?<tr>\d+)ms\s+polish=(?<po>\d+)ms\s+format=(?<fo>\d+)ms\s+' +
+           '(?:sense=(?<sense>\w+)/(?<sems>\d+)ms\s+)?' +
            'clipboard=(?<cb>\d+)ms\s+speculative=(?<spec>\w+)'
 
 $rows = Get-Content $Path | ForEach-Object {
@@ -54,6 +56,8 @@ $rows = Get-Content $Path | ForEach-Object {
             Format      = [int]$Matches.fo
             Clipboard   = [int]$Matches.cb
             Speculative = $Matches.spec
+            Sense       = if ($Matches.sense) { $Matches.sense } else { 'off' }
+            SenseMs     = if ($Matches.sems)  { [int]$Matches.sems } else { 0 }
         }
     }
 }
@@ -112,6 +116,15 @@ Write-Host "Speculation" -ForegroundColor Cyan
 Write-Host ("  used    : {0,3} dictations, median wait {1}ms" -f $spec.Count, (Stat ($spec | ForEach-Object { $_.Wait })).Median)
 Write-Host ("  not used: {0,3} dictations, median wait {1}ms" -f $norm.Count, (Stat ($norm | ForEach-Object { $_.Wait })).Median)
 Write-Host ""
+
+$checked = @($rows | Where-Object { $_.Sense -ne 'off' })
+if ($checked.Count -gt 0) {
+    $suspect = @($checked | Where-Object { $_.Sense -eq 'suspect' })
+    Write-Host "Sense check" -ForegroundColor Cyan
+    Write-Host ("  checked : {0,3} dictations, median cost {1}ms" -f $checked.Count, (Stat ($checked | ForEach-Object { $_.SenseMs })).Median)
+    Write-Host ("  flagged : {0,3} ({1:P0}) - see SENSE-SUSPECT lines in the log for the phrase" -f $suspect.Count, ($suspect.Count / $checked.Count))
+    Write-Host ""
+}
 
 if ($Slowest -gt 0) {
     Write-Host "Slowest $Slowest" -ForegroundColor Cyan

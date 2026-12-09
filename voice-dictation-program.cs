@@ -1479,8 +1479,14 @@ sealed class TrayApp : ApplicationContext
         // already been primed or there is none.
         if (_settings.OfflineMode)
         {
-            try { LocalLlm.PrimeInBackground(LocalLlm.Discover(), _settings.PolishPrompt); }
-            catch { }
+            // Resolve the SAME endpoint the cleanup will use. Priming a different
+            // server than the one that does the work warms the wrong cache and the
+            // first dictation still pays the cold cost.
+            _ = Task.Run(async () =>
+            {
+                try { LocalLlm.PrimeInBackground(await ResolveLocalEndpoint(), _settings.PolishPrompt); }
+                catch { }
+            });
         }
 
         // 0 disables auto-stop entirely (end it with a click or the hotkey).
@@ -1779,7 +1785,24 @@ sealed class TrayApp : ApplicationContext
         string output = tail.Output;
         Log.Write("FORMATTED", JsonSerializer.Serialize(output));
         _overlay.SetText(output);
-        _overlay.SetStatus("\u2705 Done!");
+
+        // The text is still pasted. Withholding it would be worse: the user would
+        // lose a dictation over a judgement the model gets wrong roughly one time in
+        // eight, and they can see and fix a flagged phrase in a second. What changes
+        // is that nonsense no longer arrives looking finished.
+        if (tail.Sense.Verdict == SenseCheck.Verdict.Suspect)
+        {
+            Log.Write("SENSE-SUSPECT", tail.Sense.SuspectPhrase is null
+                ? "reads as garbled, phrase not located"
+                : JsonSerializer.Serialize(tail.Sense.SuspectPhrase));
+            _overlay.SetStatus(tail.Sense.SuspectPhrase is null
+                ? "\u26a0 Check this one \u2014 may be misheard"
+                : $"\u26a0 Check: \u201c{Shorten(tail.Sense.SuspectPhrase, 40)}\u201d");
+        }
+        else
+        {
+            _overlay.SetStatus("\u2705 Done!");
+        }
 
         var clip = System.Diagnostics.Stopwatch.StartNew();
         var tcs = new TaskCompletionSource();
@@ -1803,6 +1826,30 @@ sealed class TrayApp : ApplicationContext
         _overlay.HideOverlay();
         Log.Write("=== CYCLE END ===");
     }
+
+    // Which local server the cleanup and the sense check both talk to.
+    //
+    // Prefer a model measured for this job over whichever one happens to be running.
+    // Reusing a neighbour's server costs no memory, which is why it used to come
+    // first - but Global Autocorrect runs gemma-4-E4B, which narrates instead of
+    // answering and scores 0/3 at spotting nonsense, so a sense check on it would be
+    // theatre. When a model from LocalLlmHost.PreferredModels is installed we host it
+    // ourselves and accept the memory; otherwise the old order stands, because any
+    // cleanup beats none.
+    private static async Task<LocalEndpoint> ResolveLocalEndpoint()
+    {
+        LocalEndpoint endpoint = null;
+        if (LocalLlmHost.HasPreferredModel())
+            endpoint = await LocalLlmHost.EnsureRunning();
+
+        endpoint ??= LocalLlm.Discover();
+        if (endpoint is null && LocalLlmHost.CanRunWithoutDownloading)
+            endpoint = await LocalLlmHost.EnsureRunning();
+        return endpoint;
+    }
+
+    private static string Shorten(string s, int max) =>
+        string.IsNullOrEmpty(s) || s.Length <= max ? s : s.Substring(0, max).TrimEnd() + "…";
 
     // One structured line per dictation, written at the moment the text reaches the
     // screen. Deliberately machine-readable (key=value, fixed order) so a run of them
@@ -1832,10 +1879,18 @@ sealed class TrayApp : ApplicationContext
                 ? 0
                 : rec.TotalBytesWritten / (double)(AudioRecorder.SAMPLE_RATE * 2);
 
+            string sense = (tail?.Sense?.Verdict ?? SenseCheck.Verdict.Unchecked) switch
+            {
+                SenseCheck.Verdict.Sensible => "ok",
+                SenseCheck.Verdict.Suspect => "suspect",
+                _ => "off",
+            };
+
             Log.Write("TIMING",
                 $"wait={waitMs}ms words={words} audio={audioSec:0.0}s "
                 + $"transcribe={tail?.TranscribeMs ?? 0}ms polish={tail?.PolishMs ?? 0}ms "
-                + $"format={tail?.FormatMs ?? 0}ms clipboard={clipboardMs}ms "
+                + $"format={tail?.FormatMs ?? 0}ms sense={sense}/{tail?.Sense?.ElapsedMs ?? 0}ms "
+                + $"clipboard={clipboardMs}ms "
                 + $"speculative={(usedSpeculative ? "used" : "no")}");
         }
         catch (Exception ex)
@@ -1862,6 +1917,9 @@ sealed class TrayApp : ApplicationContext
         public long TranscribeMs;
         public long PolishMs;
         public long FormatMs;
+
+        // Whether the finished text reads as sense, and which phrase does not.
+        public SenseCheck.Result Sense = new();
     }
 
     private async Task<TailResult> RunTail(byte[] wav)
@@ -1888,7 +1946,27 @@ sealed class TrayApp : ApplicationContext
         r.FormatMs = sw.ElapsedMilliseconds;
 
         r.Output = output;
+
+        // Checked here rather than at the paste, so the speculative path pays for it
+        // during the silence the app is already waiting through. On that path it
+        // costs the user nothing at all.
+        r.Sense = await CheckSense(output);
         return r;
+    }
+
+    // Only meaningful on a model measured for it; on anything else the verdict stays
+    // Unchecked and nothing is claimed either way.
+    private async Task<SenseCheck.Result> CheckSense(string output)
+    {
+        if (_settings.OfflineMode && LocalLlmHost.HasPreferredModel())
+        {
+            try { return await SenseCheck.Run(await LocalLlmHost.EnsureRunning(), output); }
+            catch (Exception ex)
+            {
+                Log.Write("SENSE-CHECK-FAILED", ex.GetType().Name + ": " + ex.Message);
+            }
+        }
+        return new SenseCheck.Result();
     }
 
     // A tail started before the recording stopped, plus what the recording looked like
@@ -1996,12 +2074,14 @@ sealed class TrayApp : ApplicationContext
     // a deliberate degrade, not a failure: throwing would discard the dictation.
     private async Task<string> PolishLocally(string systemPrompt, string text)
     {
-        // Prefer a server that is already running — Global Autocorrect's, usually.
-        // Only start our own when there is none, since two copies of a multi-gigabyte
-        // model will not fit alongside each other on a laptop GPU.
-        var endpoint = LocalLlm.Discover();
-        if (endpoint is null && LocalLlmHost.CanRunWithoutDownloading)
-            endpoint = await LocalLlmHost.EnsureRunning();
+        // Prefer a model measured for this job over whichever one happens to be
+        // running. Reusing a neighbour's server costs no memory, which is why it used
+        // to come first - but Global Autocorrect runs gemma-4-E4B, which narrates
+        // instead of answering and scores 0/3 at spotting nonsense. A sense check on
+        // it would be theatre. When a model from LocalLlmHost.PreferredModels is
+        // installed we host it ourselves and accept the memory; otherwise the old
+        // order stands, because any cleanup beats none.
+        var endpoint = await ResolveLocalEndpoint();
 
         if (endpoint is null)
         {
