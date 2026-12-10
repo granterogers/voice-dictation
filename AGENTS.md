@@ -272,6 +272,66 @@ Cases are drawn from dictation output that actually broke, and the `Regression_*
 each name the bug they lock down. When you fix a formatter bug, add the failing input as
 a `Regression_*` case first.
 
+### The stress suite — synthesized speech, run on GitHub
+
+`.github/workflows/stress.yml`, two tiers split by what they cost.
+
+| tier | what it does | when |
+|---|---|---|
+| **fast** | formatter invariants over a corpus **and 25,000 generated transcripts** | every push and PR, seconds |
+| **speech** | Windows TTS → the app's own `LocalWhisper` → the app's own `MessageFormatter` | weekly + `workflow_dispatch`, minutes |
+
+```powershell
+# fast tier, locally
+dotnet restore "tests\VoiceDictation.Tests.csproj" --source "https://api.nuget.org/v3/index.json"
+dotnet test "tests\VoiceDictation.Tests.csproj" --no-restore
+
+# speech tier, locally (downloads a ~150MB ggml model on first run)
+dotnet run --project "tests\stress\VoiceDictation.Stress.csproj" -- --rounds=2
+```
+
+**Write invariants, not just examples.** Every formatter bug this project has shipped
+was a rule that worked on the examples in front of its author and failed on the next
+message. An example proves one input works; an invariant proves a class of inputs
+cannot break. The hand-written corpus found **nothing**; adding the generated one found
+**187 failures in four real bugs** within a minute. The invariants that earn their keep:
+
+- **no word is lost** — `StripTrailingCommentary` once silently deleted everything
+  after a line beginning "Let me know"
+- **idempotent** — the output is re-formatted on every preview update, so a rule that
+  changes its own output makes the preview flicker and the paste differ from the screen
+- **greeting and sign-off each get their own line** — the hard requirement, and the one
+  that must hold with no cleanup model running at all
+- **no transcription artifact survives** — `>>`, `[BLANK_AUDIO]`, CJK hallucinations
+
+`TranscriptFuzzer` is seeded; a failure prints the seed, and replaying it through
+`TranscriptFuzzer.Build(seed)` reproduces the exact input. `SoakTests` runs 25,000 in
+one test and reports violations **grouped by rule**, because "117 failures, all the
+same shape" is a diagnosis and a list of failing seeds is not.
+
+**The speech tier asserts invariants, never accuracy.** No formatter can restore a word
+the recogniser never heard, so word accuracy is printed to watch (median 100%, worst
+46% on the Base model) rather than asserted. A suite that fails for something this repo
+cannot fix gets ignored.
+
+**What CI cannot test, and never will.** A GitHub runner has no GPU, no microphone and
+no interactive desktop, so the tray, global hotkeys, the overlay, clipboard paste,
+audio capture and the local cleanup model are all out of reach. Those still need a live
+probe or the trace log on a real machine (§6).
+
+Two project-layout traps, both already hit:
+
+- `tests/stress/` is a **separate project nested inside `tests/`**, so
+  `VoiceDictation.Tests.csproj` must `<Compile Remove="stress\**" />`. Without it the
+  default glob swallows the stress sources (which need `System.Speech`) *and* its
+  generated `obj\**\AssemblyInfo.cs`, failing with `CS0579` duplicate attributes. Same
+  lesson as the app excluding `tests/**`, one level down.
+- `dotnet test` has **no `--source` switch**, so `NuGet.config` (§3) means restore must
+  be a separate step. The workflow does this; so must you.
+
+`Log` was moved out of `voice-dictation-program.cs` into **`Log.cs`** so `LocalWhisper`
+can be compiled into the stress project without dragging in WinForms and NAudio.
+
 ### Everything else is still manual
 
 - Anything touching the OS (hotkeys, z-order, audio, tray) needs a live probe or the trace

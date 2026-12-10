@@ -20,7 +20,30 @@ internal static class MessageFormatter
     {
         "best wishes", "best regards", "kind regards", "warm regards", "all the best",
         "many thanks", "thank you so much", "thanks so much", "thank you", "thanks",
-        "sincerely", "cheers", "talk soon", "take care", "regards"
+        "sincerely", "cheers", "talk soon", "take care", "regards",
+        // Added after the fuzzer found messages ending in them that were never peeled
+        // onto their own line. Matching is longest-first, so "thanks a lot" is tried
+        // before "thanks" and the whole phrase moves together.
+        "thanks a lot", "thanks again", "many thanks indeed", "cheers for now",
+        "speak soon", "all the very best", "with thanks", "much appreciated",
+    };
+
+    // Sign-offs that close a message and are never said mid-sentence, so they may be
+    // peeled off even when dictation ran them straight on from the last clause with no
+    // full stop - "...also can you let Danny know cheers."
+    //
+    // The rest of SignOffPhrases stay ambiguous on purpose. "thanks", "thank you",
+    // "regards" and "take care" all appear inside ordinary sentences ("send her my
+    // regards", "take care of it", "I will send you my thanks"), so those still need a
+    // clause boundary or a trailing name before they are treated as a sign-off.
+    // Splitting the list this way is what lets a run-on sign-off work without tearing
+    // a normal sentence in half.
+    internal static readonly string[] UnambiguousSignOffs =
+    {
+        "best wishes", "best regards", "kind regards", "warm regards", "many thanks",
+        "sincerely", "cheers", "talk soon", "all the best", "thanks a lot",
+        "thank you so much", "thanks so much", "thanks again", "many thanks indeed",
+        "cheers for now", "speak soon", "all the very best",
     };
 
     // Sanity-check a cleanup model's reply against what it was given.
@@ -168,6 +191,18 @@ internal static class MessageFormatter
 
     // Capitalised words that are not names. Without these, "Right, Monday. We can ship
     // then." reads as an address to someone called Monday.
+    // Words that follow "Right," or "Okay," but are never the person being addressed.
+    // Needed because dropping the "next word is capitalised" requirement - which is
+    // what made "Right, Justin, we need..." fall through - also lets "Right, so, we
+    // need..." look like an address to someone called "so".
+    internal static readonly string[] NonAddresseeWords =
+    {
+        "so", "well", "then", "yes", "no", "yeah", "and", "but", "we", "i", "it",
+        "that", "this", "the", "there", "here", "what", "when", "if", "as", "let",
+        "just", "can", "could", "should", "would", "have", "has", "is", "are", "ok",
+        "okay", "right", "also", "now", "look", "listen", "sorry", "thanks",
+    };
+
     internal static readonly string[] CalendarWords =
     {
         "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
@@ -293,17 +328,47 @@ internal static class MessageFormatter
         // otherwise pass both tests.
         var addressMatch = Regex.Match(text,
             @"^(Right|Okay|OK|Alright|Morning|Afternoon|Evening|Yeah|Yes|So|Well)\s*,\s*"
-            + @"([A-Z][a-z'-]{1,20})\s*[,.!]\s+(?=[A-Z])");
+            + @"([A-Za-z][A-Za-z'-]{1,20})\s*[,.!]\s+(?=\w)",
+            RegexOptions.IgnoreCase);
         if (addressMatch.Success
-            && !CalendarWords.Contains(addressMatch.Groups[2].Value, StringComparer.OrdinalIgnoreCase))
+            && !CalendarWords.Contains(addressMatch.Groups[2].Value, StringComparer.OrdinalIgnoreCase)
+            && !NonAddresseeWords.Contains(addressMatch.Groups[2].Value, StringComparer.OrdinalIgnoreCase))
         {
             var marker = addressMatch.Groups[1].Value;
             var name = addressMatch.Groups[2].Value;
+            // The recogniser sometimes returns a clip with no capitals at all, so the
+            // name is capitalised here rather than trusted to arrive that way.
+            name = $"{char.ToUpper(name[0])}{name.Substring(1)}";
             greetingLine = $"{char.ToUpper(marker[0])}{marker.Substring(1).ToLower()}, {name},";
             text = text.Substring(addressMatch.Length).TrimStart();
+            if (text.Length > 0 && char.IsLower(text[0]))
+                text = char.ToUpper(text[0]) + text.Substring(1);
         }
 
-        var greetingMatch = Regex.Match(text, @"^(Hi|Hey|Hello|Dear|Greetings)\s+([A-Za-z][A-Za-z'-]{0,30})\s*[,.!]?\s*", RegexOptions.IgnoreCase);
+        // A greeting with nobody named - "Morning.", "Hello." - still opens a message
+        // and still belongs on its own line. Only when a body follows: a message that
+        // is nothing but "Hi." has no body to separate it from.
+        if (greetingLine is null)
+        {
+            var bareMatch = Regex.Match(text,
+                @"^(Morning|Good morning|Good afternoon|Good evening|Afternoon|Evening|Hi|Hello|Hey)"
+                + @"\s*[,.!]\s+(?=\w)", RegexOptions.IgnoreCase);
+            if (bareMatch.Success && text.Length > bareMatch.Length)
+            {
+                var word = bareMatch.Groups[1].Value;
+                greetingLine = $"{char.ToUpper(word[0])}{word.Substring(1).ToLower()},";
+                text = text.Substring(bareMatch.Length).TrimStart();
+                if (text.Length > 0 && char.IsLower(text[0]))
+                    text = char.ToUpper(text[0]) + text.Substring(1);
+            }
+        }
+
+        // "Dear Mr Patel" is one addressee, not the name "Mr" followed by a body that
+        // starts "Patel,". A title takes the word after it.
+        var greetingMatch = Regex.Match(text,
+            @"^(Hi|Hey|Hello|Dear|Greetings)\s+"
+            + @"((?:Mr|Mrs|Ms|Miss|Dr|Prof|Professor)\.?\s+[A-Za-z][A-Za-z'-]{0,30}"
+            + @"|[A-Za-z][A-Za-z'-]{0,30})\s*[,.!]?\s*", RegexOptions.IgnoreCase);
         if (greetingLine is null && greetingMatch.Success)
         {
             var salutation = greetingMatch.Groups[1].Value;
@@ -321,34 +386,57 @@ internal static class MessageFormatter
 
         // Peel the sign-off off the tail BEFORE paragraphing, so it never gets glued
         // onto the last body paragraph.
-        string signOffLine = null;
-        // The name may follow on a new line ("Thanks,\nGrant") or inline after a comma
-        // ("Thanks, Grant") — dictation produces both — so the separator is [,\s]+.
-        // Group 1 is still required to equal a known sign-off phrase exactly, which is
-        // what stops "Thanks for looking at the drawings" being treated as a sign-off.
         //
-        // A COMMA also counts as the boundary before the sign-off. Speech runs the two
-        // together — "...if I can help with anything else, best wishes." — and
-        // requiring a full stop meant the sign-off only got its own line when the
-        // cleanup model happened to insert one first. Layout must not depend on that:
-        // with no model running, or a rejected reply, the message came out in a block.
-        var tailMatch = Regex.Match(text, @"(?:^|(?<=[.!?,])\s+|\n)\s*([A-Za-z][A-Za-z ]*?)[,.!]?(?:[,\s]+([A-Z][A-Za-z'-]{1,20}(?: [A-Z][A-Za-z'-]{1,20})?))?\s*[.!]?\s*$");
-        if (tailMatch.Success)
+        // Searched PHRASE-FIRST, not punctuation-first. The previous version looked for
+        // "a clause at the end, optionally followed by a capitalised name", then checked
+        // whether that clause was a known sign-off. By this point sentences have already
+        // been capitalised, so in "We need twelve units. Cheers." the regex matched the
+        // whole body as the clause and "Cheers" as the NAME, found "We need twelve
+        // units" was not a sign-off, and gave up - leaving the sign-off glued on. It had
+        // one match and one chance, and the leftmost match is rarely the tail.
+        //
+        // Asking "does this end with a sign-off I recognise?" cannot be hijacked that
+        // way. Longest phrase first, so "thank you so much" wins over "thank you".
+        string signOffLine = null;
+        foreach (var phrase in SignOffPhrases.OrderByDescending(p => p.Length))
         {
-            var candidate = tailMatch.Groups[1].Value.Trim();
-            foreach (var phrase in SignOffPhrases)
-            {
-                if (!candidate.Equals(phrase, StringComparison.OrdinalIgnoreCase)) continue;
-                var head = $"{char.ToUpper(candidate[0])}{candidate.Substring(1).ToLower()}";
-                var name = tailMatch.Groups[2].Success ? tailMatch.Groups[2].Value.Trim() : "";
-                signOffLine = name.Length > 0 ? $"{head},\n{name}" : $"{head}.";
-                text = text.Substring(0, tailMatch.Index).TrimEnd();
-                // Cutting at a comma leaves the body ending "...anything else," which
-                // then reads as a sentence that was chopped. Close it properly.
-                if (text.EndsWith(",", StringComparison.Ordinal))
-                    text = text.Substring(0, text.Length - 1).TrimEnd() + ".";
-                break;
-            }
+            var m = Regex.Match(text,
+                @"\b" + Regex.Escape(phrase) + @"\b[,.!]?"
+                + @"(?:[,\s]+(?<name>[A-Z][A-Za-z'-]{1,20}(?: [A-Z][A-Za-z'-]{1,20})?))?"
+                + @"\s*[.!]?\s*$",
+                RegexOptions.IgnoreCase);
+            if (!m.Success) continue;
+
+            // A sign-off starts a clause. Without this, "I will send you my thanks."
+            // would be torn into "I will send you my." plus "Thanks." A trailing name
+            // is evidence enough on its own, because dictation runs the two together
+            // ("...six hundred millimetres thanks, Grant").
+            bool atClauseStart = m.Index == 0
+                || Regex.IsMatch(text.Substring(0, m.Index), @"[.!?,]\s*$|\n\s*$");
+            bool unambiguous = UnambiguousSignOffs.Contains(phrase, StringComparer.OrdinalIgnoreCase);
+            if (!atClauseStart && !m.Groups["name"].Success && !unambiguous) continue;
+
+            var head = $"{char.ToUpper(phrase[0])}{phrase.Substring(1).ToLower()}";
+            // IgnoreCase makes the [A-Z] in the name pattern meaningless, so a clip
+            // that arrived without capitals yields "grant". Left alone, the next
+            // format pass capitalises it and the output changes every time it is
+            // re-run - the preview flickers and the paste differs from the screen.
+            var name = m.Groups["name"].Success
+                ? string.Join(" ", m.Groups["name"].Value.Trim().Split(' ',
+                      StringSplitOptions.RemoveEmptyEntries)
+                      .Select(w => char.ToUpper(w[0]) + w.Substring(1)))
+                : "";
+            signOffLine = name.Length > 0 ? $"{head},\n{name}" : $"{head}.";
+
+            text = text.Substring(0, m.Index).TrimEnd();
+            // Cutting leaves the body unterminated - at a comma, "...anything else,";
+            // at a run-on, "...can you let Danny know". Either way the last sentence
+            // reads as chopped. Close it.
+            if (text.EndsWith(",", StringComparison.Ordinal))
+                text = text.Substring(0, text.Length - 1).TrimEnd();
+            if (text.Length > 0 && !".!?".Contains(text[text.Length - 1]))
+                text += ".";
+            break;
         }
 
         // Respect the paragraph breaks the AI pass already produced — the previous
@@ -360,6 +448,29 @@ internal static class MessageFormatter
             var flat = Regex.Replace(block.Replace('\n', ' '), @"\s+", " ").Trim();
             if (flat.Length == 0) continue;
             paragraphs.AddRange(SplitIntoParagraphs(flat));
+        }
+
+        // Speech trails off without finishing its punctuation - "...hope that helps,"
+        // - and a message pasted with a dangling comma reads as cut short.
+        //
+        // A full stop is only ADDED to a message that has a greeting or a sign-off.
+        // Such a message is a letter, and its paragraphs should be whole sentences. A
+        // bare fragment is left exactly as dictated: "I think I can" must not become
+        // "I think I can." - the app does not invent punctuation the speaker did not
+        // say, and FormatterTests pins that down deliberately.
+        //
+        // A dangling comma is removed either way, because it is wrong in both.
+        if (paragraphs.Count > 0)
+        {
+            var last = paragraphs[paragraphs.Count - 1].TrimEnd();
+            if (last.EndsWith(",", StringComparison.Ordinal))
+                last = last.Substring(0, last.Length - 1).TrimEnd();
+
+            bool isLetter = greetingLine != null || signOffLine != null;
+            if (isLetter && last.Length > 0 && !".!?:".Contains(last[last.Length - 1]))
+                last += ".";
+
+            paragraphs[paragraphs.Count - 1] = last;
         }
 
         var result = new List<string>();

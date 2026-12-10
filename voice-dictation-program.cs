@@ -36,23 +36,8 @@ static class Program
 
 // Diagnostic trace, written next to the exe. Deliberately never records API keys or
 // credentials - only pipeline stage names, sound file names, and transcript text.
-static class Log
-{
-    private static readonly object Gate = new object();
-    public static readonly string Path =
-        System.IO.Path.Combine(AppContext.BaseDirectory, "voice-dictation.log");
-
-    public static void Write(string stage, string detail = "")
-    {
-        try
-        {
-            lock (Gate)
-                File.AppendAllText(Path,
-                    $"{DateTime.Now:HH:mm:ss.fff}  {stage}{(detail.Length > 0 ? "  |  " + detail : "")}{Environment.NewLine}");
-        }
-        catch { }
-    }
-}
+// Log moved to Log.cs so the speech and formatting code can be compiled into a
+// test project without dragging in WinForms and NAudio. See tests/.
 
 static class SoundPlayback
 {
@@ -1156,6 +1141,11 @@ sealed class TrayApp : ApplicationContext
     // Clipboard.SetText round trip and saves 110ms from every single dictation.
     private const int CLIPBOARD_SETTLE_MS = 40;
 
+    // How much genuine silence must accompany a stale word count before auto-stop is
+    // allowed to believe it. Short enough to be invisible inside any sensible
+    // timeout, long enough to outlast the gap between two syllables.
+    private const double WordStopSilenceFloorSec = 0.8;
+
     private static double SpeculativeAfterSeconds(int idleStopSec) =>
         idleStopSec < SPECULATIVE_MIN_WINDOW_SEC
             ? double.MaxValue                      // never
@@ -1554,7 +1544,22 @@ sealed class TrayApp : ApplicationContext
                 // the words just spoken. Without this the clock keeps running through
                 // the request round-trip, so the effective timeout is shorter than the
                 // configured one by however long the preview took.
-                bool wordsIdle = idle.HasWordSignal && !previewInFlight
+                // Two detectors, and the word signal is not allowed to stop a recording
+                // on its own.
+                //
+                // "No new words" means the live preview has not CHANGED, which is not
+                // the same as the user having stopped: a slow preview, a backed-off
+                // interval, or Whisper mis-hearing a phrase it already mis-heard all
+                // leave the count unmoved while speech continues. That cut a sentence
+                // off mid-flow ("...the one thing that constant crashing is to me").
+                //
+                // Audio energy is immediate and has the opposite weakness - a noisy
+                // room defeats it - so requiring a short run of real silence as well
+                // means speech has to evade both. The floor is deliberately well under
+                // the threshold: it rules out "still talking", it does not re-impose
+                // the wait the user already chose.
+                bool actuallyQuiet = rec.SilenceSeconds >= Math.Min(idleStopSec, WordStopSilenceFloorSec);
+                bool wordsIdle = idle.HasWordSignal && !previewInFlight && actuallyQuiet
                                  && idle.SecondsSinceNewWords >= idleStopSec;
                 bool soundIdle = !idle.HasWordSignal && rec.SilenceSeconds >= idleStopSec;
 

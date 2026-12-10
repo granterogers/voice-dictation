@@ -1,0 +1,46 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    The speech tier of the stress suite.
+
+    Speaks each corpus entry aloud with the Windows speech synthesiser, transcribes the
+    audio back with the app's OWN LocalWhisper, formats the result with the app's OWN
+    MessageFormatter, and checks the invariants against it.
+
+    Separate from VoiceDictation.Tests because it is slow (seconds per utterance, not
+    microseconds), Windows-only, and needs a model downloaded. The fast tier must stay
+    fast enough to run after every edit.
+
+    It compiles the app's source files directly rather than referencing the app, for the
+    reason given in AGENTS.md s9: the app is a self-contained WinExe pinned to win-x64,
+    which a plain test project cannot reference. There is still only one copy of the
+    logic under test.
+  -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+    <Nullable>annotations</Nullable>
+    <AssemblyName>VoiceDictation.Stress</AssemblyName>
+    <RootNamespace>VoiceDictation.Stress</RootNamespace>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="*.cs" />
+    <Compile Include="..\StressCorpus.cs" Link="StressCorpus.cs" />
+    <Compile Include="..\..\MessageFormatter.cs" Link="MessageFormatter.cs" />
+    <Compile Include="..\..\LocalWhisper.cs" Link="LocalWhisper.cs" />
+    <Compile Include="..\..\Log.cs" Link="Log.cs" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="System.Speech" Version="8.0.0" />
+    <PackageReference Include="Whisper.net" Version="1.9.1" />
+    <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
+  </ItemGroup>
+
+</Project>

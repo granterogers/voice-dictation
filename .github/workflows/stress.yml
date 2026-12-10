@@ -1,0 +1,92 @@
+# Stress suite
+#
+# Two tiers, deliberately split by what they cost.
+#
+#   fast    pure text. The formatter's invariants over a hand-written corpus and over
+#           25,000 generated transcripts. Seconds. Runs on every push and PR.
+#
+#   speech  the real thing: Windows speech synthesis -> the app's own LocalWhisper ->
+#           the app's own MessageFormatter. Minutes, and needs a model download, so it
+#           runs on a schedule and on demand rather than on every commit.
+#
+# What is NOT tested here, and cannot be: the tray, global hotkeys, the dictation
+# overlay, clipboard paste, audio capture, and the local cleanup model. A GitHub runner
+# has no GPU, no microphone and no interactive desktop. Those still need a live probe
+# or the trace log on a real machine - see AGENTS.md s6 and s9.
+#
+# The speech tier fails the build on an INVARIANT violation only. It reports word
+# accuracy without asserting it: no formatter can restore a word the recogniser never
+# heard, so failing on a mis-hearing would fail the build for something this repo
+# cannot fix, and a suite that cries wolf gets ignored.
+
+name: stress
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # 06:00 UTC on Mondays - the speech tier is slow, so it runs weekly rather than nightly.
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Speech rounds (each round speaks the whole corpus)'
+        required: false
+        default: '2'
+
+jobs:
+  fast:
+    name: formatter invariants
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      # NuGet.config pins package sources to a local cache that only exists on the
+      # author's machine (AGENTS.md s3). Restore here must be told where packages
+      # actually live, exactly as the local build is.
+      - name: Restore
+        run: >
+          dotnet restore tests/VoiceDictation.Tests.csproj
+          --source "https://api.nuget.org/v3/index.json"
+
+      - name: Test
+        run: dotnet test tests/VoiceDictation.Tests.csproj --no-restore --verbosity normal
+
+  speech:
+    name: synthesized speech
+    runs-on: windows-latest
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      # The ggml model is ~150MB and does not change between runs.
+      - name: Cache Whisper model
+        uses: actions/cache@v4
+        with:
+          path: tests/stress/bin/Release/net8.0-windows/win-x64/models
+          key: whisper-base-v1
+
+      - name: Restore
+        run: >
+          dotnet restore tests/stress/VoiceDictation.Stress.csproj
+          --source "https://api.nuget.org/v3/index.json"
+
+      - name: Build
+        run: >
+          dotnet build tests/stress/VoiceDictation.Stress.csproj
+          -c Release --no-restore
+
+      - name: Speak, transcribe, format, check
+        run: >
+          dotnet run --project tests/stress/VoiceDictation.Stress.csproj
+          -c Release --no-build
+          -- --rounds=${{ github.event.inputs.rounds || '2' }}

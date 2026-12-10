@@ -160,6 +160,26 @@ internal static class LocalLlmHost
                 return null;
             }
 
+            // Adopt a server already serving this model instead of starting another.
+            //
+            // The server is a separate process that outlives the app, so every restart
+            // used to start a fresh one beside the last. Three models then shared an
+            // 8GB GPU and cleanup went from ~500ms to 10.7s - slow enough that the live
+            // preview went stale and auto-stop fired while the user was still speaking.
+            // A leak here does not look like a leak; it looks like the app cutting out.
+            foreach (var existing in LocalLlm.DiscoverAll())
+            {
+                if (!string.Equals(Path.GetFullPath(existing.ModelPath ?? ""),
+                                   Path.GetFullPath(model),
+                                   StringComparison.OrdinalIgnoreCase)) continue;
+                if (!await LocalLlm.IsReady(existing, ct).ConfigureAwait(false)) continue;
+
+                Log.Write("LLM-HOST", $"adopted existing server pid {existing.Pid} on {existing.BaseAddress}");
+                _endpoint = existing;
+                try { _proc = Process.GetProcessById(existing.Pid); JobLifetime.Adopt(_proc); } catch { }
+                return _endpoint;
+            }
+
             int port = FreePort();
             string key = Convert.ToHexString(RandomNumberGenerator.GetBytes(16));
 

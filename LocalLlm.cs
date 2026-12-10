@@ -58,6 +58,43 @@ internal static class LocalLlm
     /// Finds a running llama.cpp server owned by this user. Cached briefly, because
     /// the WMI query is not cheap and a dictation cycle asks more than once.
     /// </summary>
+    /// <summary>
+    /// Every local server currently running, newest discovery order. Used to adopt a
+    /// server this app started before it was restarted, rather than starting a second
+    /// copy of the same multi-gigabyte model beside it.
+    /// </summary>
+    public static List<LocalEndpoint> DiscoverAll()
+    {
+        var found = new List<LocalEndpoint>();
+        try
+        {
+            foreach (var name in ServerExeNames)
+            {
+                foreach (var proc in Process.GetProcessesByName(name))
+                {
+                    using (proc)
+                    {
+                        var cmd = CommandLineOf(proc.Id);
+                        if (string.IsNullOrEmpty(cmd)) continue;
+                        if (!int.TryParse(Arg(cmd, "--port"), out int p) || p <= 0) continue;
+
+                        found.Add(new LocalEndpoint(
+                            new Uri($"http://127.0.0.1:{p}"),
+                            Arg(cmd, "--api-key") ?? "",
+                            Arg(cmd, "-m") ?? Arg(cmd, "--model") ?? "",
+                            proc.Id,
+                            name));
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Write("LOCAL-LLM", "enumeration failed: " + ex.Message);
+        }
+        return found;
+    }
+
     public static LocalEndpoint Discover(bool force = false)
     {
         if (!force && _cached is not null && DateTime.UtcNow - _cachedAt < CacheFor)

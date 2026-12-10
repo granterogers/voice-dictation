@@ -15,6 +15,17 @@
        The app is a self-contained WinExe pinned to win-x64 and pulls in WinForms and
        NAudio; linking the one file it needs keeps the tests fast, cross-target and
        guarantees they exercise exactly the code that ships. -->
+  <!-- The speech tier is a separate project nested one level down. Exclude it, or the
+       default **/*.cs glob swallows BOTH its sources - which need System.Speech and
+       Whisper.net, neither referenced here - and its generated obj\**\AssemblyInfo.cs,
+       which collides with this project's own and fails the build with CS0579 duplicate
+       attributes. Same lesson as the app project excluding tests\** (AGENTS.md s9),
+       one level further down. -->
+  <ItemGroup>
+    <Compile Remove="stress\**" />
+    <None Remove="stress\**" />
+  </ItemGroup>
+
   <ItemGroup>
     <Compile Include="..\MessageFormatter.cs" Link="MessageFormatter.cs" />
     <Compile Include="..\SpeechIdleTracker.cs" Link="SpeechIdleTracker.cs" />
