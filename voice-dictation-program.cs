@@ -704,21 +704,8 @@ sealed class OverlayForm : Form
         _btnClose.CircleColor = Shift(bg, 34);
         _btnClose.MarkColor = Color.FromArgb(236, 72, 62);
         _btnClose.Invalidate();
-        // Two looks for the transcript, resolved here because the overlay keeps no
-        // settings of its own. The provisional one is blended halfway to the overlay
-        // background rather than being a fixed grey: the user picks both colours, so
-        // any constant would be invisible against some combinations and glaring
-        // against others.
-        _solidTextColor = s.TextColor;
-        _dimTextColor = Color.FromArgb(
-            (s.TextColor.R + bg.R) / 2,
-            (s.TextColor.G + bg.G) / 2,
-            (s.TextColor.B + bg.B) / 2);
-        _solidFont = new Font("Segoe UI", s.OverlayFontSize, FontStyle.Regular);
-        _dimFont = new Font("Segoe UI", s.OverlayFontSize, FontStyle.Italic);
-
-        _textLabel.ForeColor = _provisional ? _dimTextColor : _solidTextColor;
-        _textLabel.Font = _provisional ? _dimFont : _solidFont;
+        _textLabel.ForeColor = s.TextColor;
+        _textLabel.Font = new Font("Segoe UI", s.OverlayFontSize);
     }
 
     // ------------------------------------------------------------------ sizing
@@ -886,40 +873,14 @@ sealed class OverlayForm : Form
         _animTimer.Start();
     }
 
-    /// <summary>
-    /// Shows text in the overlay. <paramref name="provisional"/> marks it as the live
-    /// preview rather than the result.
-    ///
-    /// The preview runs a deliberately fast, inaccurate model - its job is to drive
-    /// auto-stop by counting words, not to read them - so its text is routinely wrong
-    /// in ways the final paste is not. Shown in the same ink as the result it looks
-    /// like the app is about to paste nonsense. Dimmed and italic, it reads as what it
-    /// is: proof the app is hearing you, not a draft of the output.
-    /// </summary>
-    public void SetText(string text, bool provisional = false)
+    public void SetText(string text)
     {
-        if (InvokeRequired) { Invoke(() => SetText(text, provisional)); return; }
-        ApplyProvisional(provisional);
+        if (InvokeRequired) { Invoke(() => SetText(text)); return; }
         _fullText = text ?? "";
         // Grow to fit rather than truncating at a fixed character count; only text
         // beyond the maximum window height is trimmed, and then from the front.
         RelayoutForText();
         AssertTopmost();
-    }
-
-    private bool _provisional;
-    private Color _solidTextColor = Color.White;
-    private Color _dimTextColor = Color.Gray;
-    private Font _solidFont;
-    private Font _dimFont;
-
-    private void ApplyProvisional(bool on)
-    {
-        if (_provisional == on) return;
-        _provisional = on;
-        if (_solidFont is null || _dimFont is null) return;   // before ApplyColors
-        _textLabel.ForeColor = on ? _dimTextColor : _solidTextColor;
-        _textLabel.Font = on ? _dimFont : _solidFont;
     }
 
     public void SetStatus(string status)
@@ -1802,7 +1763,7 @@ sealed class TrayApp : ApplicationContext
                         var t = await LocalWhisper.Transcribe(
                             LocalWhisper.FinalModel, tailWav, displayCts.Token);
                         if (!string.IsNullOrWhiteSpace(t) && !displayCts.IsCancellationRequested)
-                            _overlay.SetText(PreviewText(StripStopKeyword(t)), provisional: true);
+                            _overlay.SetText(PreviewText(StripStopKeyword(t)));
                     }
                     catch (OperationCanceledException) { }
                     catch (Exception ex)
@@ -1855,8 +1816,8 @@ sealed class TrayApp : ApplicationContext
                                 PlayDoneOnce();
                             }
 
-                            _overlay.SetText(PreviewText(StripStopKeyword(liveText)), provisional: true);
-                            _overlay.SetStatus("\U0001F3A4 Listening\u2026 (rough preview)");
+                            _overlay.SetText(PreviewText(StripStopKeyword(liveText)));
+                            _overlay.SetStatus("\U0001F3A4 Listening...");
                         }
                     }
                     catch (Exception ex)
