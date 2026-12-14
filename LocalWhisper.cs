@@ -31,18 +31,37 @@ internal static class LocalWhisper
     //   SmallEn       465MB   2217ms    5.9x
     //   LargeV3Turbo  1.5GB   9423ms    1.4x
     //
-    // Base is the default for BOTH passes, chosen by the user against these numbers.
-    // The obvious expectation — that the largest model is the most accurate and
-    // therefore the right one for the final pass — did not survive measurement: on
-    // that clip Base read "earlier" and "microvellum" correctly where SmallEn gave
-    // "only" and "micro vellum", while running three times faster. LargeV3Turbo was
-    // the most accurate of the three, but by one word, for twelve times the wait,
-    // and the wait after speaking stops is the thing users actually feel.
+    // Base was once the default for BOTH passes, chosen against these numbers on a
+    // single clip where it read "earlier" and "microvellum" correctly and SmallEn did
+    // not. That clip was misleading.
+    //
+    // Re-measured on real dictation kept from this machine, 10.4s of ordinary speech,
+    // the gap is not subtle:
+    //
+    //   Base          "Constie Margot answered the question as well, it wasn't a kiss."
+    //   SmallEn       "The customer had got an answer to their question, so it wasn't my case."
+    //   LargeV3Turbo  "The customer got an answer to their question, so I'm not going
+    //                  to put it in my case."
+    //
+    // Base is not slightly worse there, it is unusable. The earlier comparison, and
+    // the synthesized stress corpus, both missed this because clearly articulated
+    // speech does not separate these models at all - every one of them scored
+    // identically on the corpus. Only a real voice discriminates.
+    //
+    // So the passes are split. The PREVIEW only has to drive auto-stop, which counts
+    // words rather than reading them, so it stays on Base and stays fast. The FINAL
+    // pass is what reaches the clipboard and moves to SmallEn.
+    //
+    // LargeV3Turbo is better again, and is the right choice the moment the GPU is
+    // free: on CPU it runs at 0.9x realtime, so it would add ten seconds of waiting
+    // to ten seconds of speech. Vulkan loads and works, but another application's
+    // 5.11GB model currently leaves it a few hundred MB of an 8GB card, which makes
+    // the GPU path four times SLOWER than CPU. Revisit when that changes.
     //
     // Where the models still differ is domain nouns, and no cleanup pass can repair
     // those: it cannot restore a word that was never heard.
     public const GgmlType PreviewModel = GgmlType.Base;
-    public const GgmlType FinalModel = GgmlType.Base;
+    public const GgmlType FinalModel = GgmlType.SmallEn;
 
     // whisper.cpp defaults to min(4, hardware_concurrency) threads, which on a
     // 20-core machine leaves most of the CPU idle while the user waits. Measured on
@@ -259,12 +278,11 @@ internal static class LocalWhisper
         finally { Gate.Release(); }
     }
 
-    // Final-pass models in order of preference. Base first (see the measurements
-    // above); the larger two are only used when Base is somehow absent, since any
-    // model is better than refusing to transcribe. A machine that already downloaded
-    // LargeV3Turbo keeps the file but no longer waits for it.
+    // Final-pass models in order of preference. SmallEn first, for the reason given
+    // above; Base remains the last resort because any model beats refusing to
+    // transcribe, and it is the one guaranteed to be installed.
     private static readonly GgmlType[] FinalPreference =
-        { GgmlType.Base, GgmlType.SmallEn, GgmlType.LargeV3Turbo };
+        { GgmlType.SmallEn, GgmlType.LargeV3Turbo, GgmlType.Base };
 
     public static GgmlType BestAvailableFinal()
     {
