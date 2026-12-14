@@ -23,6 +23,8 @@ internal static class Program
 {
     private static async Task<int> Main(string[] args)
     {
+        if (args.Contains("--bench")) return await Bench.Run(args);
+
         var model = args.Contains("--small") ? GgmlType.SmallEn : GgmlType.Base;
         int rounds = 1;
         var roundsArg = args.FirstOrDefault(a => a.StartsWith("--rounds="));

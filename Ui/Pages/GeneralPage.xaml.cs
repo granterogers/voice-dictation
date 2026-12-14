@@ -32,8 +32,14 @@ public partial class GeneralPage : Page
             DeviceBox.Items.Add(WaveInEvent.GetCapabilities(i).ProductName);
         DeviceBox.SelectedIndex = Math.Clamp(s.InputDeviceIndex + 1, 0, DeviceBox.Items.Count - 1);
 
+        StopWordOn.IsChecked = s.StopKeywordEnabled;
+        StopWordBox.Text = string.IsNullOrWhiteSpace(s.StopKeyword)
+            ? global::StopKeyword.DefaultKeyword
+            : s.StopKeyword;
+
         _loading = false;
         RefreshModeStatus();
+        RefreshStopWord();
     }
 
     private static string Describe(double seconds) =>
@@ -55,6 +61,38 @@ public partial class GeneralPage : Page
         if (_loading) return;
         SettingsContext.Settings.SilenceTimeoutSec = (int)Math.Round(e.NewValue);
         SettingsContext.Touch();
+    }
+
+    private void StopWordToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        SettingsContext.Settings.StopKeywordEnabled = StopWordOn.IsChecked == true;
+        SettingsContext.Touch();
+        RefreshStopWord();
+    }
+
+    private void StopWordChanged(object sender, TextChangedEventArgs e)
+    {
+        // A slider can raise its event before x:Name fields exist (UI-STYLE, and the
+        // trap in AGENTS.md s10); a TextBox raises TextChanged during parsing for the
+        // same reason, so the same null check applies.
+        if (StopWordBox is null || _loading) return;
+
+        var word = StopWordBox.Text?.Trim();
+
+        // An empty box would silently disable the feature while the toggle still reads
+        // on, which looks like a bug. Keep the saved word until a real one is typed.
+        if (string.IsNullOrWhiteSpace(word)) return;
+
+        SettingsContext.Settings.StopKeyword = word;
+        SettingsContext.Touch();
+    }
+
+    private void RefreshStopWord()
+    {
+        // Greyed rather than hidden: a control that vanishes makes the card below jump
+        // up the page, and the user loses their place.
+        StopWordCard.IsEnabled = StopWordOn.IsChecked == true;
     }
 
     private void DeviceChanged(object sender, SelectionChangedEventArgs e)

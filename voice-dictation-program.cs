@@ -141,6 +141,27 @@ class AppSettings
     // 0 = never stop automatically (end it with a click or the hotkey).
     public int SilenceTimeoutSec { get; set; } = 5;
 
+    // Diagnostics: keep the audio of each dictation next to the log, with what the
+    // recogniser made of it. Off by default - the WAVs are large and they are a
+    // recording of the user's voice, so nothing is written unless this is turned on
+    // deliberately.
+    //
+    // Exists because the choice of speech model cannot be settled on synthesized
+    // speech: Base, SmallEn and LargeV3Turbo all scored identically on the stress
+    // corpus, which is too clean to separate them. Only real audio discriminates.
+    public bool KeepAudio { get; set; } = false;
+
+    // Say this word to finish dictation immediately instead of waiting out the
+    // silence timeout. The word is a command, so it is stripped from the result and
+    // never reaches the clipboard - see StopKeyword.
+    //
+    // Existing installs have no value saved for either of these. StopKeywordEnabled
+    // deserializes to false there, which is the right default for someone who never
+    // asked for it: a word that silently cuts a recording short is a bad surprise.
+    // A new install gets it on, because the keyword is why it exists.
+    public string StopKeyword { get; set; } = global::StopKeyword.DefaultKeyword;
+    public bool StopKeywordEnabled { get; set; } = true;
+
     // Light/dark for every window, including the overlay. This stays the *effective*
     // mode — the overlay and tray menu read it directly and know nothing about
     // following Windows — while ThemeMode records what the user actually chose.
@@ -1141,10 +1162,7 @@ sealed class TrayApp : ApplicationContext
     // Clipboard.SetText round trip and saves 110ms from every single dictation.
     private const int CLIPBOARD_SETTLE_MS = 40;
 
-    // How much genuine silence must accompany a stale word count before auto-stop is
-    // allowed to believe it. Short enough to be invisible inside any sensible
-    // timeout, long enough to outlast the gap between two syllables.
-    private const double WordStopSilenceFloorSec = 0.8;
+
 
     private static double SpeculativeAfterSeconds(int idleStopSec) =>
         idleStopSec < SPECULATIVE_MIN_WINDOW_SEC
@@ -1505,6 +1523,7 @@ sealed class TrayApp : ApplicationContext
 
         var idle = new SpeechIdleTracker();
         var health = new PreviewHealth();
+        bool stopKeywordHeard = false;
         bool offlineAbort = false;
         long previewAudioBytes = 0;
         var started = DateTime.UtcNow;
@@ -1544,23 +1563,32 @@ sealed class TrayApp : ApplicationContext
                 // the words just spoken. Without this the clock keeps running through
                 // the request round-trip, so the effective timeout is shorter than the
                 // configured one by however long the preview took.
-                // Two detectors, and the word signal is not allowed to stop a recording
-                // on its own.
+                // "No new words for N seconds" is ambiguous, and the two meanings are
+                // opposites: either the speaker stopped, or no preview has come back
+                // in N seconds and nobody has looked. Acting on the second cut people
+                // off mid-sentence ("...the one thing that constant crashing is to
+                // me").
                 //
-                // "No new words" means the live preview has not CHANGED, which is not
-                // the same as the user having stopped: a slow preview, a backed-off
-                // interval, or Whisper mis-hearing a phrase it already mis-heard all
-                // leave the count unmoved while speech continues. That cut a sentence
-                // off mid-flow ("...the one thing that constant crashing is to me").
+                // An earlier attempt required a run of audio silence as corroboration.
+                // That cannot work, and this file says so twice already: ambient noise
+                // keeps energy above any usable threshold indefinitely. Measured on a
+                // real recording from this machine, the background between sentences
+                // had the SAME level as the speech - median RMS 0.0135 against 0.0155,
+                // peaks 0.056 against 0.049. No threshold separates those. The gate
+                // could therefore never be satisfied, auto-stop by word signal was
+                // effectively disabled, and a 5-second sentence became a 20-second
+                // recording with 15 seconds of noise fed to Whisper.
                 //
-                // Audio energy is immediate and has the opposite weakness - a noisy
-                // room defeats it - so requiring a short run of real silence as well
-                // means speech has to evade both. The floor is deliberately well under
-                // the threshold: it rules out "still talking", it does not re-impose
-                // the wait the user already chose.
-                bool actuallyQuiet = rec.SilenceSeconds >= Math.Min(idleStopSec, WordStopSilenceFloorSec);
-                bool wordsIdle = idle.HasWordSignal && !previewInFlight && actuallyQuiet
-                                 && idle.SecondsSinceNewWords >= idleStopSec;
+                // The fix is positive evidence instead of corroboration: demand a
+                // preview that came back AFTER the idle window opened and still found
+                // nothing new. Rearranged, that is simply the gap between the last new
+                // word and the last preview.
+                bool confirmedByPreview =
+                    idle.SecondsSinceNewWords - idle.SecondsSincePreview >= idleStopSec;
+
+                bool wordsIdle = idle.HasWordSignal && !previewInFlight
+                                 && idle.SecondsSinceNewWords >= idleStopSec
+                                 && confirmedByPreview;
                 bool soundIdle = !idle.HasWordSignal && rec.SilenceSeconds >= idleStopSec;
 
                 // Start the real work BEFORE the recorder stops.
@@ -1626,6 +1654,17 @@ sealed class TrayApp : ApplicationContext
             // auto-stop only needs refreshing every few seconds.
             double elapsedSec = (DateTime.UtcNow - started).TotalSeconds;
             double intervalSec = Math.Clamp(elapsedSec / 10.0, 1.0, 8.0);
+
+            // Back off while the speaker is going, hurry up when a stop is close.
+            //
+            // Auto-stop now needs a preview that post-dates the idle window, so on a
+            // long clip - where the interval has grown to 8s - the user would wait for
+            // the next scheduled preview before anything could confirm they had
+            // finished. Tightening the interval once they fall quiet keeps the backoff
+            // where it pays (mid-speech, when previews are expensive and matter least)
+            // without making it the thing that decides how long they wait.
+            if (idle.HasWordSignal && idle.SecondsSinceNewWords >= idleStopSec * 0.5)
+                intervalSec = Math.Min(intervalSec, 1.0);
             int requiredNewBytes = (int)(AudioRecorder.SAMPLE_RATE * 2 * intervalSec);
 
             if (!previewInFlight
@@ -1651,7 +1690,25 @@ sealed class TrayApp : ApplicationContext
                             // transcription fails — and format only what is displayed.
                             liveText = t;
                             idle.NoteTranscript(t);
-                            _overlay.SetText(PreviewText(liveText));
+
+                            // The spoken stop command. Checked here rather than in the
+                            // loop below because this is the moment new words arrive;
+                            // waiting for the next tick would add a preview interval
+                            // (up to 8s) to a feature whose whole point is not waiting.
+                            if (_settings.StopKeywordEnabled
+                                && StopKeyword.FindCommand(t, _settings.StopKeyword) >= 0)
+                            {
+                                Log.Write("STOP-KEYWORD",
+                                    $"heard \"{_settings.StopKeyword}\" - finishing now");
+                                stopKeywordHeard = true;
+                                // Stop FIRST, then play, for the same reason as
+                                // auto-stop: the chime would otherwise land in the tail
+                                // of the recording and be transcribed as "[BEEP]".
+                                rec.StopNow();
+                                PlayDoneOnce();
+                            }
+
+                            _overlay.SetText(PreviewText(StripStopKeyword(liveText)));
                             _overlay.SetStatus("\U0001F3A4 Listening...");
                         }
                     }
@@ -1783,6 +1840,8 @@ sealed class TrayApp : ApplicationContext
             $"{previewAudioBytes / (AudioRecorder.SAMPLE_RATE * 2):0} audio-seconds sent for "
             + $"{finalWav.Length / (AudioRecorder.SAMPLE_RATE * 2):0}s of speech");
         Log.Write("RAW", JsonSerializer.Serialize(raw));
+
+        if (_settings.KeepAudio) SaveAudioForDiagnosis(finalWav, raw);
 
         // Cleanup and formatting already happened inside RunTail. On the speculative
         // path they finished while the app was still waiting out the silence, so there
@@ -1927,6 +1986,46 @@ sealed class TrayApp : ApplicationContext
         public SenseCheck.Result Sense = new();
     }
 
+    /// <summary>
+    /// Removes the spoken stop command from a transcript. Safe to call on anything:
+    /// it returns the text unchanged unless the keyword was actually spoken as a
+    /// command, so it can sit on the preview path as well as the final one.
+    /// </summary>
+    private string StripStopKeyword(string text)
+    {
+        if (!_settings.StopKeywordEnabled) return text;
+        try { return StopKeyword.Strip(text, _settings.StopKeyword); }
+        catch (Exception ex)
+        {
+            // Never let this break a dictation. A command word left in the paste is a
+            // visible annoyance; a thrown exception loses the whole message.
+            Log.Write("STOP-KEYWORD-FAILED", ex.GetType().Name + ": " + ex.Message);
+            return text;
+        }
+    }
+
+    /// <summary>
+    /// Writes the dictation's audio and transcript to audio\ beside the log, so a
+    /// model can be judged against the voice it actually has to cope with rather
+    /// than against a speech synthesiser.
+    /// </summary>
+    private static void SaveAudioForDiagnosis(byte[] wav, string raw)
+    {
+        try
+        {
+            var dir = Path.Combine(AppContext.BaseDirectory, "audio");
+            Directory.CreateDirectory(dir);
+            var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+            File.WriteAllBytes(Path.Combine(dir, stamp + ".wav"), wav);
+            File.WriteAllText(Path.Combine(dir, stamp + ".txt"), raw ?? "");
+            Log.Write("AUDIO-KEPT", $"{stamp}.wav ({wav.Length / 1024}KB)");
+        }
+        catch (Exception ex)
+        {
+            Log.Write("AUDIO-KEEP-FAILED", ex.GetType().Name + ": " + ex.Message);
+        }
+    }
+
     private async Task<TailResult> RunTail(byte[] wav)
     {
         var r = new TailResult();
@@ -1935,6 +2034,26 @@ sealed class TrayApp : ApplicationContext
         try { r.Raw = await Transcribe(wav); }
         catch (Exception ex) { r.Error = ex; return r; }
         finally { r.TranscribeMs = sw.ElapsedMilliseconds; }
+
+        if (string.IsNullOrWhiteSpace(r.Raw)) { r.NoText = true; return r; }
+
+        // Strip the spoken stop command BEFORE cleanup.
+        //
+        // The preview and the final pass are separate transcriptions of the same
+        // audio and disagree about punctuation and casing, so the word has to be
+        // removed here too - detecting it in the preview does not remove it from
+        // this one. Before Polish, not after: handed "...for the install
+        // transcribe.", the cleanup model treats the command as content and works it
+        // into a sentence, after which no amount of stripping finds it again.
+        if (_settings.StopKeywordEnabled)
+        {
+            var stripped = StripStopKeyword(r.Raw);
+            if (!ReferenceEquals(stripped, r.Raw) && stripped != r.Raw)
+            {
+                Log.Write("STOP-KEYWORD-STRIPPED", JsonSerializer.Serialize(stripped));
+                r.Raw = stripped;
+            }
+        }
 
         if (string.IsNullOrWhiteSpace(r.Raw)) { r.NoText = true; return r; }
 

@@ -73,6 +73,33 @@
             </StackPanel>
         </ui:CardControl>
 
+        <!-- Sits next to the pause timeout on purpose: both answer "when does
+             listening end?", and the keyword is the impatient answer to it. -->
+        <ui:CardControl Icon="{ui:SymbolIcon Flash24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Finish on a spoken word" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Say a chosen word to finish straight away instead of waiting for the pause. The word is removed from what gets pasted." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ui:ToggleSwitch x:Name="StopWordOn" Checked="StopWordToggled" Unchecked="StopWordToggled"
+                             AutomationProperties.Name="Finish on a spoken word" />
+        </ui:CardControl>
+
+        <ui:CardControl x:Name="StopWordCard" Icon="{ui:SymbolIcon TextBulletListSquare24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="The word to listen for" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Pick something you would not say by accident in the middle of a message." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ui:TextBox x:Name="StopWordBox" Width="160" MaxLength="32"
+                        TextChanged="StopWordChanged"
+                        AutomationProperties.Name="The word to listen for" />
+        </ui:CardControl>
+
         <ui:CardControl Icon="{ui:SymbolIcon Mic24}">
             <ui:CardControl.Header>
                 <StackPanel>

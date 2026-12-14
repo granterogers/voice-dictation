@@ -62,10 +62,25 @@ internal sealed class PreviewHealth
 internal sealed class SpeechIdleTracker
 {
     private long _lastWordsTicks;
+    private long _lastPreviewTicks;
     private int _wordCount;
     private int _anyPreview;
 
-    public SpeechIdleTracker() => Touch();
+    public SpeechIdleTracker() { Touch(); NotePreview(); }
+
+    /// <summary>
+    /// When a preview last CAME BACK, whether or not it contained new words.
+    ///
+    /// "No new words for 3 seconds" is ambiguous on its own: it can mean the speaker
+    /// stopped, or that no preview has returned in 3 seconds and nobody has looked.
+    /// Those are opposite situations and the second one cut people off mid-sentence.
+    /// Separating the two timestamps lets the caller insist on positive evidence - a
+    /// preview that post-dates the idle window and still found nothing new.
+    /// </summary>
+    public void NotePreview() => Interlocked.Exchange(ref _lastPreviewTicks, DateTime.UtcNow.Ticks);
+
+    public double SecondsSincePreview =>
+        (DateTime.UtcNow - new DateTime(Interlocked.Read(ref _lastPreviewTicks), DateTimeKind.Utc)).TotalSeconds;
 
     public void Touch() => Interlocked.Exchange(ref _lastWordsTicks, DateTime.UtcNow.Ticks);
 
@@ -84,6 +99,7 @@ internal sealed class SpeechIdleTracker
     public bool NoteTranscript(string text)
     {
         Volatile.Write(ref _anyPreview, 1);
+        NotePreview();
 
         int n = CountWords(text);
         if (n <= Volatile.Read(ref _wordCount)) return false;
