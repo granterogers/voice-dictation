@@ -39,7 +39,13 @@ There is no deploy script, no base64 bundling, and no GitHub Contents API — se
 
 ### Rules
 
-- **Commit and push only when the user asks.** They test first.
+- **Push whenever the work is ready - do not ask.** Standing permission, given
+  2026-12-14, replacing the earlier "only when the user asks" rule. Build, run the
+  tests, relaunch the app, then commit and push. Verify the tag landed (section 4) and
+  rebuild afterwards so the running app does not lag it.
+  This covers this repo's `main` only. It is not permission for anything else
+  outward-facing, nor for pushing work that is untested or that the user has
+  explicitly asked to review first.
 - Work on `main`. That is what this repo does; do not open branches or PRs unprompted.
 - **Prefer the PowerShell tool for `git push`.** The Bash tool's `git push` has returned a
   silent exit 128 in this environment, repeatedly, for reasons never diagnosed.

@@ -704,8 +704,21 @@ sealed class OverlayForm : Form
         _btnClose.CircleColor = Shift(bg, 34);
         _btnClose.MarkColor = Color.FromArgb(236, 72, 62);
         _btnClose.Invalidate();
-        _textLabel.ForeColor = s.TextColor;
-        _textLabel.Font = new Font("Segoe UI", s.OverlayFontSize);
+        // Two looks for the transcript, resolved here because the overlay keeps no
+        // settings of its own. The provisional one is blended halfway to the overlay
+        // background rather than being a fixed grey: the user picks both colours, so
+        // any constant would be invisible against some combinations and glaring
+        // against others.
+        _solidTextColor = s.TextColor;
+        _dimTextColor = Color.FromArgb(
+            (s.TextColor.R + bg.R) / 2,
+            (s.TextColor.G + bg.G) / 2,
+            (s.TextColor.B + bg.B) / 2);
+        _solidFont = new Font("Segoe UI", s.OverlayFontSize, FontStyle.Regular);
+        _dimFont = new Font("Segoe UI", s.OverlayFontSize, FontStyle.Italic);
+
+        _textLabel.ForeColor = _provisional ? _dimTextColor : _solidTextColor;
+        _textLabel.Font = _provisional ? _dimFont : _solidFont;
     }
 
     // ------------------------------------------------------------------ sizing
@@ -873,14 +886,40 @@ sealed class OverlayForm : Form
         _animTimer.Start();
     }
 
-    public void SetText(string text)
+    /// <summary>
+    /// Shows text in the overlay. <paramref name="provisional"/> marks it as the live
+    /// preview rather than the result.
+    ///
+    /// The preview runs a deliberately fast, inaccurate model - its job is to drive
+    /// auto-stop by counting words, not to read them - so its text is routinely wrong
+    /// in ways the final paste is not. Shown in the same ink as the result it looks
+    /// like the app is about to paste nonsense. Dimmed and italic, it reads as what it
+    /// is: proof the app is hearing you, not a draft of the output.
+    /// </summary>
+    public void SetText(string text, bool provisional = false)
     {
-        if (InvokeRequired) { Invoke(() => SetText(text)); return; }
+        if (InvokeRequired) { Invoke(() => SetText(text, provisional)); return; }
+        ApplyProvisional(provisional);
         _fullText = text ?? "";
         // Grow to fit rather than truncating at a fixed character count; only text
         // beyond the maximum window height is trimmed, and then from the front.
         RelayoutForText();
         AssertTopmost();
+    }
+
+    private bool _provisional;
+    private Color _solidTextColor = Color.White;
+    private Color _dimTextColor = Color.Gray;
+    private Font _solidFont;
+    private Font _dimFont;
+
+    private void ApplyProvisional(bool on)
+    {
+        if (_provisional == on) return;
+        _provisional = on;
+        if (_solidFont is null || _dimFont is null) return;   // before ApplyColors
+        _textLabel.ForeColor = on ? _dimTextColor : _solidTextColor;
+        _textLabel.Font = on ? _dimFont : _solidFont;
     }
 
     public void SetStatus(string status)
@@ -1013,6 +1052,55 @@ sealed class AudioRecorder : IDisposable
 
     public byte[] GetCurrentWav() { lock (_lock) { _writer.Flush(); return SilenceLeadIn(_ms.ToArray()); } }
     public byte[] GetFinalWav() { lock (_lock) { _writer.Flush(); return SilenceLeadIn(_ms.ToArray()); } }
+
+    /// <summary>
+    /// The last <paramref name="seconds"/> of audio as a standalone WAV.
+    ///
+    /// Lets the on-screen preview run the accurate model at a cost that does not grow
+    /// with the length of the dictation. Re-transcribing the whole clip each time is
+    /// what forces the preview onto the fast, inaccurate model: a twenty-second clip
+    /// costs twice what a ten-second one does, every single pass.
+    ///
+    /// A fresh canonical header is written rather than the original patched. Rewriting
+    /// the RIFF and data sizes in place is exactly the kind of assumption about where a
+    /// WAV's audio starts that has already cost this project time (see SilenceLeadIn).
+    /// </summary>
+    public byte[] GetTailWav(double seconds)
+    {
+        var full = GetCurrentWav();
+        if (full is null) return null;
+
+        int data = FindDataChunk(full);
+        if (data < 0) return full;
+
+        int bytesPerSec = SAMPLE_RATE * 2;                 // 16-bit mono
+        int available = full.Length - data;
+        int want = Math.Min(available, (int)(seconds * bytesPerSec));
+        want -= want % 2;                                  // never split a sample
+        if (want <= 0) return null;
+
+        int start = data + available - want;
+
+        var wav = new byte[44 + want];
+        using (var ms = new MemoryStream(wav))
+        using (var w = new BinaryWriter(ms))
+        {
+            w.Write(System.Text.Encoding.ASCII.GetBytes("RIFF"));
+            w.Write(36 + want);
+            w.Write(System.Text.Encoding.ASCII.GetBytes("WAVEfmt "));
+            w.Write(16);                                   // PCM header size
+            w.Write((short)1);                             // PCM
+            w.Write((short)1);                             // mono
+            w.Write(SAMPLE_RATE);
+            w.Write(bytesPerSec);                          // byte rate
+            w.Write((short)2);                             // block align
+            w.Write((short)16);                            // bits per sample
+            w.Write(System.Text.Encoding.ASCII.GetBytes("data"));
+            w.Write(want);
+        }
+        Buffer.BlockCopy(full, start, wav, 44, want);
+        return wav;
+    }
 
     /// <summary>
     /// Replaces the start of the recording with digital silence, so the start chime
@@ -1161,6 +1249,12 @@ sealed class TrayApp : ApplicationContext
     // carried from the first version; 40ms is still several times the observed
     // Clipboard.SetText round trip and saves 110ms from every single dictation.
     private const int CLIPBOARD_SETTLE_MS = 40;
+
+    // The on-screen preview transcribes only this much of the tail, so its cost stays
+    // flat however long the dictation runs. Long enough to show a sentence, short
+    // enough that the accurate model keeps up.
+    private const double DisplayPreviewWindowSec = 8.0;
+    private const double DisplayPreviewIntervalSec = 1.5;
 
 
 
@@ -1524,6 +1618,18 @@ sealed class TrayApp : ApplicationContext
         var idle = new SpeechIdleTracker();
         var health = new PreviewHealth();
         bool stopKeywordHeard = false;
+
+        // The on-screen preview, run SEPARATELY from the word signal that drives
+        // auto-stop.
+        //
+        // Keeping them apart is deliberate. Auto-stop counts words on the whole clip
+        // with the fast model, and that signal was only just repaired; a rolling
+        // window would make the count stop growing while the speaker was still going,
+        // which is precisely the failure that was fixed. So the window feeds the
+        // screen and nothing else.
+        bool displayInFlight = false;
+        var displayCts = new CancellationTokenSource();
+        var lastDisplay = DateTime.MinValue;
         bool offlineAbort = false;
         long previewAudioBytes = 0;
         var started = DateTime.UtcNow;
@@ -1629,6 +1735,8 @@ sealed class TrayApp : ApplicationContext
                     // the tail of the recording and Whisper transcribes it as "[BEEP]".
                     rec.StopNow();
                     PlayDoneOnce();
+                    // Free the transcription gate for the final pass immediately.
+                    try { displayCts.Cancel(); } catch { }
                 }
             }
 
@@ -1666,6 +1774,45 @@ sealed class TrayApp : ApplicationContext
             if (idle.HasWordSignal && idle.SecondsSinceNewWords >= idleStopSec * 0.5)
                 intervalSec = Math.Min(intervalSec, 1.0);
             int requiredNewBytes = (int)(AudioRecorder.SAMPLE_RATE * 2 * intervalSec);
+
+            // Accurate preview over a short window, for the screen only.
+            //
+            // Not started once the speaker has fallen quiet: every transcription goes
+            // through one gate, so a window job running when auto-stop fires would
+            // make the FINAL pass queue behind it - adding to the one wait the user
+            // actually feels, in order to improve a preview they have stopped reading.
+            bool nearingStop = idle.HasWordSignal
+                               && idle.SecondsSinceNewWords >= idleStopSec * 0.5;
+
+            if (!displayInFlight && !nearingStop
+                && LocalWhisper.IsInstalled(LocalWhisper.FinalModel)
+                && _settings.OfflineMode
+                && rec.TotalBytesWritten >= 16000
+                && (DateTime.UtcNow - lastDisplay).TotalSeconds >= DisplayPreviewIntervalSec)
+            {
+                displayInFlight = true;
+                lastDisplay = DateTime.UtcNow;
+                var tailWav = rec.GetTailWav(DisplayPreviewWindowSec);
+
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        if (tailWav is null) return;
+                        var t = await LocalWhisper.Transcribe(
+                            LocalWhisper.FinalModel, tailWav, displayCts.Token);
+                        if (!string.IsNullOrWhiteSpace(t) && !displayCts.IsCancellationRequested)
+                            _overlay.SetText(PreviewText(StripStopKeyword(t)), provisional: true);
+                    }
+                    catch (OperationCanceledException) { }
+                    catch (Exception ex)
+                    {
+                        // Display only - never allowed to affect the dictation.
+                        Log.Write("DISPLAY-PREVIEW-FAILED", ex.GetType().Name + ": " + ex.Message);
+                    }
+                    finally { displayInFlight = false; }
+                });
+            }
 
             if (!previewInFlight
                 && rec.BytesSinceLastChunk >= requiredNewBytes
@@ -1708,8 +1855,8 @@ sealed class TrayApp : ApplicationContext
                                 PlayDoneOnce();
                             }
 
-                            _overlay.SetText(PreviewText(StripStopKeyword(liveText)));
-                            _overlay.SetStatus("\U0001F3A4 Listening...");
+                            _overlay.SetText(PreviewText(StripStopKeyword(liveText)), provisional: true);
+                            _overlay.SetStatus("\U0001F3A4 Listening\u2026 (rough preview)");
                         }
                     }
                     catch (Exception ex)
