@@ -771,13 +771,26 @@ sealed class OverlayForm : Form
         return "… " + string.Join(" ", words.Skip(lo));
     }
 
+    // Grows to fit, but never shrinks until the next dictation starts.
+    //
+    // The preview is re-transcribed from scratch several times a second, and the text
+    // it returns is not monotonic: a word the recogniser reconsiders can make the
+    // whole thing briefly shorter. Sizing the window to whatever the latest preview
+    // happens to need makes it jump up and down while the user is still speaking,
+    // which reads as the app malfunctioning rather than as transcription in progress.
+    //
+    // A floor is enough to stop that. ShowOverlay clears it, so the window still
+    // starts small for the next dictation and only ever grows within one.
     private void RelayoutForText()
     {
         int required = MeasureRequiredHeight(_fullText, out int maxTextHeight);
         _textLabel.Text = FitToHeight(_fullText, maxTextHeight);
-        _targetHeight = required;
+        _heightFloor = Math.Max(_heightFloor, required);
+        _targetHeight = _heightFloor;
         if (Visible && !_animTimer.Enabled) _animTimer.Start();
     }
+
+    private int _heightFloor = MIN_HEIGHT;
 
     // ------------------------------------------------------------------ animation
 
@@ -850,6 +863,7 @@ sealed class OverlayForm : Form
         _textLabel.Text = "";
         _fullText = "";
 
+        _heightFloor = MIN_HEIGHT;
         _targetHeight = MIN_HEIGHT;
         _animHeight = MIN_HEIGHT;
 
@@ -1212,9 +1226,13 @@ sealed class TrayApp : ApplicationContext
     private const int CLIPBOARD_SETTLE_MS = 40;
 
     // The on-screen preview transcribes only this much of the tail, so its cost stays
-    // flat however long the dictation runs. Long enough to show a sentence, short
-    // enough that the accurate model keeps up.
-    private const double DisplayPreviewWindowSec = 8.0;
+    // flat however long the dictation runs.
+    //
+    // The window length IS the refresh rate: the accurate model runs at roughly 2.7x
+    // realtime, so an eight-second window only yields a new preview every three
+    // seconds, which reads as the text lagging behind the speaker. Six keeps a
+    // sentence on screen while refreshing in a little over two.
+    private const double DisplayPreviewWindowSec = 6.0;
     private const double DisplayPreviewIntervalSec = 1.5;
 
 
@@ -1591,6 +1609,21 @@ sealed class TrayApp : ApplicationContext
         bool displayInFlight = false;
         var displayCts = new CancellationTokenSource();
         var lastDisplay = DateTime.MinValue;
+
+        // Exactly ONE of the two passes may write the preview text.
+        //
+        // They run on different schedules and transcribe different audio - the word
+        // pass the whole clip, the display pass only its last few seconds - so while
+        // both were writing, the overlay alternated between a long transcript and a
+        // short one several times a second, resizing to each. It read as the app
+        // glitching.
+        //
+        // The word pass writes only until the first accurate result arrives, so the
+        // overlay still fills immediately instead of sitting blank for the two or
+        // three seconds the accurate model needs. After that the display pass owns
+        // the text and the word pass goes back to doing only what it is for: counting
+        // words for auto-stop.
+        bool displayHasWritten = false;
         bool offlineAbort = false;
         long previewAudioBytes = 0;
         var started = DateTime.UtcNow;
@@ -1763,7 +1796,10 @@ sealed class TrayApp : ApplicationContext
                         var t = await LocalWhisper.Transcribe(
                             LocalWhisper.FinalModel, tailWav, displayCts.Token);
                         if (!string.IsNullOrWhiteSpace(t) && !displayCts.IsCancellationRequested)
+                        {
+                            displayHasWritten = true;
                             _overlay.SetText(PreviewText(StripStopKeyword(t)));
+                        }
                     }
                     catch (OperationCanceledException) { }
                     catch (Exception ex)
@@ -1816,7 +1852,8 @@ sealed class TrayApp : ApplicationContext
                                 PlayDoneOnce();
                             }
 
-                            _overlay.SetText(PreviewText(StripStopKeyword(liveText)));
+                            if (!displayHasWritten)
+                                _overlay.SetText(PreviewText(StripStopKeyword(liveText)));
                             _overlay.SetStatus("\U0001F3A4 Listening...");
                         }
                     }
