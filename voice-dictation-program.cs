@@ -28,6 +28,38 @@ static class Program
     {
         using var mutex = new Mutex(true, "VoiceDictation_SingleInstance", out bool isNew);
         if (!isNew) return;
+
+        // A fatal exception used to leave NOTHING in the trace log. The app simply
+        // vanished, and the only record was an APPCRASH entry in the Windows event
+        // log naming KERNELBASE.dll and an exception code - which says a managed
+        // exception escaped, and nothing whatsoever about which one or from where.
+        //
+        // Diagnosing the clipboard crash meant going and finding that event. Writing
+        // the exception here costs nothing and turns the same failure into one line
+        // in the file this project already tells you to read first (AGENTS.md s6).
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            var ex = e.ExceptionObject as Exception;
+            Log.Write("FATAL", ex is null
+                ? "unhandled non-exception: " + e.ExceptionObject
+                : $"{ex.GetType().FullName}: {ex.Message}\n{ex.StackTrace}");
+        };
+
+        // Exceptions on the WinForms UI thread. Logged and swallowed: a failed menu
+        // click or paint should not take the tray icon down with it.
+        Application.ThreadException += (_, e) =>
+            Log.Write("UI-EXCEPTION",
+                $"{e.Exception.GetType().FullName}: {e.Exception.Message}\n{e.Exception.StackTrace}");
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+
+        // A faulted Task whose exception is never observed. Harmless to log, and this
+        // pipeline is almost entirely background tasks.
+        TaskScheduler.UnobservedTaskException += (_, e) =>
+        {
+            Log.Write("UNOBSERVED-TASK", e.Exception.GetBaseException().ToString());
+            e.SetObserved();
+        };
+
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new TrayApp());
@@ -1040,8 +1072,20 @@ sealed class AudioRecorder : IDisposable
     /// the RIFF and data sizes in place is exactly the kind of assumption about where a
     /// WAV's audio starts that has already cost this project time (see SilenceLeadIn).
     /// </summary>
-    public byte[] GetTailWav(double seconds)
+    public byte[] GetTailWav(double seconds) => GetWindowWav(0, seconds, fromEnd: true);
+
+    /// <summary>
+    /// Audio from <paramref name="fromSec"/> onwards, capped at
+    /// <paramref name="maxLenSec"/>, as a standalone WAV. Returns null when there is
+    /// not enough audio yet. Also reports how long the returned span actually is, so
+    /// the caller can map segment times back onto the whole recording.
+    /// </summary>
+    public byte[] GetWindowWav(double fromSec, double maxLenSec, bool fromEnd = false)
+        => GetWindowWav(fromSec, maxLenSec, fromEnd, out _);
+
+    public byte[] GetWindowWav(double fromSec, double maxLenSec, bool fromEnd, out double spanSec)
     {
+        spanSec = 0;
         var full = GetCurrentWav();
         if (full is null) return null;
 
@@ -1050,11 +1094,26 @@ sealed class AudioRecorder : IDisposable
 
         int bytesPerSec = SAMPLE_RATE * 2;                 // 16-bit mono
         int available = full.Length - data;
-        int want = Math.Min(available, (int)(seconds * bytesPerSec));
-        want -= want % 2;                                  // never split a sample
-        if (want <= 0) return null;
 
-        int start = data + available - want;
+        int want, start;
+        if (fromEnd)
+        {
+            want = Math.Min(available, (int)(maxLenSec * bytesPerSec));
+            want -= want % 2;
+            if (want <= 0) return null;
+            start = data + available - want;
+        }
+        else
+        {
+            int offset = (int)(fromSec * bytesPerSec);
+            offset -= offset % 2;
+            if (offset >= available) return null;
+            want = Math.Min(available - offset, (int)(maxLenSec * bytesPerSec));
+            want -= want % 2;
+            if (want <= 0) return null;
+            start = data + offset;
+        }
+        spanSec = want / (double)bytesPerSec;
 
         var wav = new byte[44 + want];
         using (var ms = new MemoryStream(wav))
@@ -1225,6 +1284,54 @@ sealed class TrayApp : ApplicationContext
     // Clipboard.SetText round trip and saves 110ms from every single dictation.
     private const int CLIPBOARD_SETTLE_MS = 40;
 
+    /// <summary>
+    /// Puts text on the clipboard from a dedicated STA thread, returning false rather
+    /// than throwing.
+    ///
+    /// This used to be a bare `new Thread(() => { Clipboard.SetText(output); ... })`
+    /// with no catch anywhere on it. An exception on a thread like that is not
+    /// observed by the awaiting code - it is an unhandled exception on a foreign
+    /// thread, which terminates the process. It also left the TaskCompletionSource
+    /// unset, so the only alternative to crashing was hanging.
+    ///
+    /// Both ways of reaching that are ordinary, not exotic: Clipboard.SetText throws
+    /// ArgumentException on an empty string (a silent recording formats to one), and
+    /// ExternalException whenever another application is holding the clipboard open,
+    /// which clipboard managers and remote desktop sessions do routinely.
+    /// </summary>
+    private static Task<bool> SetClipboardText(string text)
+    {
+        var tcs = new TaskCompletionSource<bool>();
+
+        var sta = new Thread(() =>
+        {
+            // Contention is transient by nature - the other process is mid-copy and
+            // lets go in milliseconds - so a couple of quick retries recover far more
+            // often than they cost.
+            for (int attempt = 1; attempt <= 3; attempt++)
+            {
+                try
+                {
+                    Clipboard.SetText(text);
+                    tcs.TrySetResult(true);
+                    return;
+                }
+                catch (Exception ex)
+                {
+                    Log.Write("CLIPBOARD-FAILED",
+                        $"attempt {attempt}/3: {ex.GetType().Name}: {ex.Message}");
+                    if (attempt < 3) Thread.Sleep(60);
+                }
+            }
+            tcs.TrySetResult(false);
+        });
+
+        sta.IsBackground = true;
+        sta.SetApartmentState(ApartmentState.STA);
+        sta.Start();
+        return tcs.Task;
+    }
+
     // The on-screen preview transcribes only this much of the tail, so its cost stays
     // flat however long the dictation runs.
     //
@@ -1233,6 +1340,11 @@ sealed class TrayApp : ApplicationContext
     // seconds, which reads as the text lagging behind the speaker. Six keeps a
     // sentence on screen while refreshing in a little over two.
     private const double DisplayPreviewWindowSec = 6.0;
+
+    // How much of the end of a preview span is treated as still in flux. Whisper
+    // re-reads a trailing word once the word after it exists, so committing right up
+    // to the edge bakes in exactly the words most likely to change.
+    private const double PreviewSettleSec = 1.2;
     private const double DisplayPreviewIntervalSec = 1.5;
 
 
@@ -1624,6 +1736,13 @@ sealed class TrayApp : ApplicationContext
         // the text and the word pass goes back to doing only what it is for: counting
         // words for auto-stop.
         bool displayHasWritten = false;
+
+        // Text the recogniser has stopped revising, and how far into the recording it
+        // reaches. The preview is committedText plus a re-read of whatever follows,
+        // so it GROWS with the dictation instead of sliding along behind it, while
+        // each pass still reads only a few seconds of audio.
+        string committedText = "";
+        double committedSec = 0;
         bool offlineAbort = false;
         long previewAudioBytes = 0;
         var started = DateTime.UtcNow;
@@ -1786,19 +1905,57 @@ sealed class TrayApp : ApplicationContext
             {
                 displayInFlight = true;
                 lastDisplay = DateTime.UtcNow;
-                var tailWav = rec.GetTailWav(DisplayPreviewWindowSec);
+
+                // Read from where the last pass stopped being sure, not from a fixed
+                // distance behind the end.
+                double from = committedSec;
+                var winWav = rec.GetWindowWav(from, DisplayPreviewWindowSec, false, out double winSpan);
 
                 _ = Task.Run(async () =>
                 {
                     try
                     {
-                        if (tailWav is null) return;
-                        var t = await LocalWhisper.Transcribe(
-                            LocalWhisper.FinalModel, tailWav, displayCts.Token);
-                        if (!string.IsNullOrWhiteSpace(t) && !displayCts.IsCancellationRequested)
+                        if (winWav is null) return;
+                        var segs = await LocalWhisper.TranscribeSegments(
+                            LocalWhisper.FinalModel, winWav, displayCts.Token);
+                        if (segs is null || displayCts.IsCancellationRequested) return;
+
+                        // Whisper revises the end of a span as more audio arrives -
+                        // a trailing word is routinely re-read once its following
+                        // word exists. Anything finishing well before the end of
+                        // this span will not be revisited, so it can be committed;
+                        // the rest is re-read next pass.
+                        var settled = new System.Text.StringBuilder();
+                        var live = new System.Text.StringBuilder();
+                        double newCommitted = from;
+
+                        foreach (var seg in segs)
+                        {
+                            bool stable = seg.End <= winSpan - PreviewSettleSec;
+                            if (stable)
+                            {
+                                settled.Append(seg.Text);
+                                newCommitted = from + seg.End;
+                            }
+                            else live.Append(seg.Text);
+                        }
+
+                        // Never commit the whole span: with nothing left live the
+                        // next pass would start from the very end and have no audio
+                        // to read until a further PreviewSettleSec had elapsed.
+                        if (newCommitted > from && live.Length > 0)
+                        {
+                            committedText += settled.ToString();
+                            committedSec = newCommitted;
+                        }
+
+                        var shown = (committedText
+                                     + (live.Length > 0 ? live.ToString() : settled.ToString())).Trim();
+
+                        if (!string.IsNullOrWhiteSpace(shown))
                         {
                             displayHasWritten = true;
-                            _overlay.SetText(PreviewText(StripStopKeyword(t)));
+                            _overlay.SetText(PreviewText(StripStopKeyword(shown)));
                         }
                     }
                     catch (OperationCanceledException) { }
@@ -2013,14 +2170,39 @@ sealed class TrayApp : ApplicationContext
             _overlay.SetStatus("\u2705 Done!");
         }
 
-        var clip = System.Diagnostics.Stopwatch.StartNew();
-        var tcs = new TaskCompletionSource();
-        var sta = new Thread(() => { Clipboard.SetText(output); tcs.SetResult(); });
-        sta.SetApartmentState(ApartmentState.STA); sta.Start();
-        await tcs.Task;
+        // Nothing to paste. Whisper labels silence rather than returning nothing, so a
+        // cycle with no speech in it arrives here as "[BLANK_AUDIO]" and strips to an
+        // empty string - and Clipboard.SetText THROWS on empty, which used to take the
+        // whole app down with it.
+        if (string.IsNullOrEmpty(output))
+        {
+            Log.Write("NOTHING-HEARD", "no speech in the recording - nothing pasted");
+            _overlay.SetStatus("\U0001F507 Didn\u2019t catch that");
+            LogCycleTiming(rec, tail, output, usedSpeculative, 0);
+            await Task.Delay(1400);
+            _overlay.HideOverlay();
+            Log.Write("=== CYCLE END ===");
+            return;
+        }
 
+        var clip = System.Diagnostics.Stopwatch.StartNew();
+        bool copied = await SetClipboardText(output);
         await Task.Delay(CLIPBOARD_SETTLE_MS);
         clip.Stop();
+
+        if (!copied)
+        {
+            // The text is on screen, so it is not lost - but pressing Ctrl+V now would
+            // paste whatever the user previously copied, which is worse than pasting
+            // nothing at all.
+            _overlay.SetStatus("\u26a0 Clipboard busy \u2014 text shown, not pasted");
+            LogCycleTiming(rec, tail, output, usedSpeculative, clip.ElapsedMilliseconds);
+            await Task.Delay(2500);
+            _overlay.HideOverlay();
+            Log.Write("=== CYCLE END ===");
+            return;
+        }
+
         Log.Write("PASTE (Ctrl+V)");
         SendCtrlV();
 

@@ -161,6 +161,34 @@ Two classes of bug in this codebase are invisible from reading the source:
 
 ---
 
+## 11. Installing
+
+`install.ps1` installs the app for the current user: it copies the publish output to
+`%LOCALAPPDATA%\Programs\VoiceDictation`, adds a Start menu entry, and registers an
+Add/Remove Programs entry so it uninstalls the ordinary way.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+.\install.ps1 -Silent -Startup      # unattended, runs at sign-in
+.\install.ps1 -Uninstall            # remove it again
+```
+
+Per-user by design: no administrator rights and nothing written outside the profile.
+A machine-wide install would need an MSI and an elevated prompt to achieve nothing
+this app needs. The standalone exe still runs on its own; this only makes it a
+properly installed application rather than a file in a build folder.
+
+Two things the script must keep doing:
+
+- **Never overwrite the user's own files on upgrade** - `settings.json`, `groq_key.txt`
+  and the log are left exactly as they are, and survive an uninstall with `-KeepData`.
+- **Never copy `models/`** from a build folder unless the target has none. They are
+  606 MB of downloaded-on-demand data and would turn a ~170 MB install into ~780 MB.
+
+There is no MSI. WiX and Inno Setup are both absent from this machine, and adding a
+build dependency to produce an installer that does less than the script does was not
+worth it. If one is ever wanted, WiX v4 installs as a dotnet tool.
+
 ## 10. The interface
 
 The Settings and Guide windows follow **`docs/UI-STYLE.md`** — a Windows 11 Settings

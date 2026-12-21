@@ -56,10 +56,20 @@ internal static class CleanupPrompt
     /// not catch it either: losing three words of twenty-three is well inside the
     /// retention threshold, which exists to catch narration, not quiet edits.
     /// Restoring the clause fixed it on every run and cost no speed.
+    /// The clause was later found to be too strong. Holding every word also held
+    /// every false start, every "so, anyway", and every tangled clause the speaker
+    /// self-corrected mid-sentence - so the output stayed recognisably a transcript
+    /// rather than becoming the written message the speaker meant.
+    ///
+    /// What the clause was actually protecting was CONTENT, not wording. So it now
+    /// says that: facts, names, numbers and requests must survive, while the speech
+    /// around them may be repaired. The retention guard still backstops it.
     public const string DefaultSystemPrompt =
-        "Rewrite dictated speech as clean written text. Fix punctuation, capitalisation "
-        + "and grammar only - keep every word the speaker said. "
-        + "Reply with the rewritten text only.";
+        "Rewrite dictated speech as the clean written message the speaker meant. "
+        + "Fix punctuation, capitalisation, grammar and agreement. Remove filler, "
+        + "false starts and repeated words, and untangle sentences the speaker "
+        + "restarted. Keep every fact, name, number, question and request - never "
+        + "drop, summarise or invent content. Reply with the rewritten text only.";
 
     /// <summary>
     /// Fragments that identify a superseded default, so an installed copy can be
@@ -78,6 +88,9 @@ internal static class CleanupPrompt
         // The first one-liner. Narration-resistant, but it dropped the instruction
         // to keep the speaker's words and the model started deleting phrases.
         "Rewrite dictated speech as clean written text. Reply with the rewritten text only.",
+        // The over-corrected successor: "keep every word" held the disfluencies too,
+        // so output read as a tidied transcript rather than a written message.
+        "and grammar only - keep every word the speaker said.",
     };
 
     /// <summary>Kept for compatibility with existing callers and tests.</summary>
@@ -119,6 +132,17 @@ internal static class CleanupPrompt
          + "you need to switch from the Microvellum sawing optimizer to the Cut Right ASCII "
          + "option.\n\nThereafter, you should be able to drag across the template patterns "
          + "you wish."),
+
+        // 5. Real dictation, with the things speech does and writing does not:
+        //    a restarted sentence, a stray "anyway", and an agreement error. The
+        //    facts all survive; the stumbling does not.
+        ("anyway hope you are doing well I had a nice weekend I was informed that you "
+         + "may possibly have been checking the wrong email address anyway so you're "
+         + "adding both to this case let me know how you're getting on with the crashing",
+
+         "Hope you are doing well, and that you had a nice weekend.\n\nI was informed "
+         + "that you may have been checking the wrong email address, so I have added "
+         + "both to this case.\n\nLet me know how you are getting on with the crashing."),
 
         ("waiting for customer info", "Waiting for customer info."),
     };

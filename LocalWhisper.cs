@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.Http.Headers;
@@ -246,7 +247,28 @@ internal static class LocalWhisper
     }
 
     /// <summary>Transcribes a 16 kHz mono WAV. Returns null if the model is unavailable.</summary>
+    /// <summary>One transcribed span, with the audio times it covers.</summary>
+    public readonly record struct Seg(string Text, double Start, double End);
+
     public static async Task<string> Transcribe(GgmlType type, byte[] wav, CancellationToken ct = default)
+    {
+        var segs = await TranscribeSegments(type, wav, ct).ConfigureAwait(false);
+        if (segs is null) return null;
+        return string.Concat(segs.Select(x => x.Text)).Trim();
+    }
+
+    /// <summary>
+    /// Transcribes, keeping each segment's start and end time.
+    ///
+    /// The live preview needs these to accumulate text rather than replace it. A
+    /// preview that re-transcribes a fixed window of the tail can never grow past
+    /// that window, so the overlay stops keeping up with a speaker who is still
+    /// talking. With times, everything the recogniser has stopped revising can be
+    /// committed and only the live edge re-read, which keeps the cost flat AND lets
+    /// the text accumulate.
+    /// </summary>
+    public static async Task<List<Seg>> TranscribeSegments(
+        GgmlType type, byte[] wav, CancellationToken ct = default)
     {
         if (!IsInstalled(type)) return null;
 
@@ -269,11 +291,13 @@ internal static class LocalWhisper
                 .Build();
             using var stream = new MemoryStream(wav, writable: false);
 
-            var text = new System.Text.StringBuilder();
+            var segs = new List<Seg>();
             await foreach (var segment in processor.ProcessAsync(stream, ct).ConfigureAwait(false))
-                text.Append(segment.Text);
+                segs.Add(new Seg(segment.Text,
+                                 segment.Start.TotalSeconds,
+                                 segment.End.TotalSeconds));
 
-            return text.ToString().Trim();
+            return segs;
         }
         finally { Gate.Release(); }
     }
