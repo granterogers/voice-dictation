@@ -37,9 +37,15 @@ public partial class GeneralPage : Page
             ? global::StopKeyword.DefaultKeyword
             : s.StopKeyword;
 
+        WakeOn.IsChecked = s.WakeWordEnabled;
+        WakeBox.Text = string.IsNullOrWhiteSpace(s.WakeWord)
+            ? global::WakeWord.DefaultStartPhrase
+            : s.WakeWord;
+
         _loading = false;
         RefreshModeStatus();
         RefreshStopWord();
+        RefreshWake();
     }
 
     private static string Describe(double seconds) =>
@@ -87,6 +93,29 @@ public partial class GeneralPage : Page
         SettingsContext.Settings.StopKeyword = word;
         SettingsContext.Touch();
     }
+
+    private void WakeToggled(object sender, RoutedEventArgs e)
+    {
+        if (_loading) return;
+        SettingsContext.Settings.WakeWordEnabled = WakeOn.IsChecked == true;
+        SettingsContext.Touch();
+        RefreshWake();
+    }
+
+    private void WakeChanged(object sender, TextChangedEventArgs e)
+    {
+        if (WakeBox is null || _loading) return;
+
+        var phrase = WakeBox.Text?.Trim();
+        // Same reasoning as StopWordChanged: an empty box must not quietly turn a
+        // feature off while its toggle still reads on.
+        if (string.IsNullOrWhiteSpace(phrase)) return;
+
+        SettingsContext.Settings.WakeWord = phrase;
+        SettingsContext.Touch();
+    }
+
+    private void RefreshWake() => WakeCard.IsEnabled = WakeOn.IsChecked == true;
 
     private void RefreshStopWord()
     {

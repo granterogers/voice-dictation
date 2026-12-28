@@ -97,7 +97,11 @@ internal static class OverlayRenderCheck
 
         overlay.SetHint(keywordOn, keyword);
         overlay.SetStatus(status);
-        if (!string.IsNullOrEmpty(text)) overlay.SetText(text);
+        // Through the same formatter the live preview uses, so the capture shows what
+        // the overlay actually renders - paragraph breaks included - rather than a
+        // hand-written string that happens to have none.
+        if (!string.IsNullOrEmpty(text))
+            overlay.SetText(MessageFormatter.EnforceMessageStructure(text));
 
         // Let the fade finish and the layout settle, pumping messages so the paint
         // and the height animation actually run.

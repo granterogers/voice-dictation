@@ -221,6 +221,25 @@ class AppSettings
     public string StopKeyword { get; set; } = global::StopKeyword.DefaultKeyword;
     public bool StopKeywordEnabled { get; set; } = true;
 
+    /// <summary>
+    /// Hold the microphone while idle and start dictating when the wake phrase is
+    /// spoken, with no hotkey and no click.
+    ///
+    /// OFF by default, and deliberately so. This is the only setting in the app that
+    /// keeps the microphone open when the user has not asked for anything, and that
+    /// is a decision to opt into rather than to discover. It also needs a local
+    /// speech model: WakeWordListener refuses to start without one rather than
+    /// streaming the room to an API.
+    /// </summary>
+    public bool WakeWordEnabled { get; set; } = false;
+
+    /// <summary>
+    /// The phrase that starts dictation. A phrase rather than a word because the
+    /// listener is running all day - see WakeWord for why two ordinary words beat one
+    /// unusual one.
+    /// </summary>
+    public string WakeWord { get; set; } = global::WakeWord.DefaultStartPhrase;
+
     // Light/dark for every window, including the overlay. This stays the *effective*
     // mode — the overlay and tray menu read it directly and know nothing about
     // following Windows — while ThemeMode records what the user actually chose.
@@ -454,11 +473,77 @@ sealed class CloseCircle : Control
     }
 }
 
+// A hairline divider. Drawn as a horizontal gradient that fades to nothing at
+// both ends rather than a flat rule butted against the padding: a full-width line
+// on a rounded, translucent panel reads as a seam between two windows, while a
+// fading one reads as a separator inside one.
+//
+// Its background is the parent's, rendered explicitly. An empty OnPaintBackground
+// under UserPaint means "not erased", not "transparent" - the same trap that once
+// left a black rectangle behind the transcript.
+sealed class RuleLine : Control
+{
+    public Color LineColor = Color.FromArgb(120, 180, 255);
+
+    public RuleLine()
+    {
+        // SupportsTransparentBackColor is required before BackColor = Transparent is
+        // even accepted - without it the setter throws at construction.
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint
+                 | ControlStyles.OptimizedDoubleBuffer
+                 | ControlStyles.SupportsTransparentBackColor, true);
+        BackColor = Color.Transparent;
+        TabStop = false;
+    }
+
+    protected override void OnPaintBackground(PaintEventArgs e)
+    {
+        if (Parent is null) { base.OnPaintBackground(e); return; }
+        var g = e.Graphics;
+        var saved = g.Save();
+        try
+        {
+            g.TranslateTransform(-Left, -Top);
+            using var pe = new PaintEventArgs(g, new Rectangle(Left, Top, Width, Height));
+            InvokePaintBackground(Parent, pe);
+            InvokePaint(Parent, pe);
+        }
+        finally { g.Restore(saved); }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        int w = Width, y = Height / 2;
+        if (w <= 4) return;
+
+        var band = new Rectangle(0, y, w, 1);
+        using var brush = new LinearGradientBrush(
+            new Rectangle(0, y, w, 2), Color.Transparent, Color.Transparent,
+            LinearGradientMode.Horizontal);
+
+        // Transparent at both ends, solid across the middle two thirds.
+        brush.InterpolationColors = new ColorBlend
+        {
+            Colors = new[]
+            {
+                Color.FromArgb(0, LineColor),
+                Color.FromArgb(210, LineColor),
+                Color.FromArgb(210, LineColor),
+                Color.FromArgb(0, LineColor),
+            },
+            Positions = new[] { 0f, 0.18f, 0.82f, 1f },
+        };
+        e.Graphics.FillRectangle(brush, band);
+    }
+}
+
 sealed class OverlayForm : Form
 {
     private readonly Label _statusLabel;
     private readonly FadeTextLabel _textLabel;
     private readonly Label _hintLabel;
+    private readonly RuleLine _topRule;
+    private readonly RuleLine _bottomRule;
     private readonly GradientPanel _panel;
     private readonly CloseCircle _btnClose;
 
@@ -473,7 +558,7 @@ sealed class OverlayForm : Form
     // The window grows UPWARDS as the transcript gets longer: the bottom edge is
     // pinned and the top edge rises, so it never creeps over the taskbar or shifts
     // sideways. Growth is eased rather than stepped so it reads as a slide.
-    private const int MIN_HEIGHT = 140;
+    private const int MIN_HEIGHT = 150;
     private const int PAD_H = 16;
     // Breathing room. These were tuned when the overlay held a title and a block of
     // text and nothing else; adding the hint line underneath left the transcript
@@ -487,8 +572,12 @@ sealed class OverlayForm : Form
     private const int STATUS_H = CLOSE_SIZE;
 
     // Breathing room between the title and the transcript.
-    private const int TITLE_GAP = 18;       // between the title row and the transcript
-    private const int HINT_H = 30;          // the hint's strip, including its own margin
+    // A rule now carries most of the separation that these gaps used to provide, so
+    // they are smaller than they were: the divider plus a small gap reads as more
+    // deliberate than a large empty one, and keeps the window shorter.
+    private const int TITLE_GAP = 6;        // between the rule and the transcript
+    private const int HINT_H = 34;          // the hint's strip, including its own margin
+    private const int RULE_H = 15;          // the divider's strip; the line sits centred
 
 
 
@@ -546,7 +635,7 @@ sealed class OverlayForm : Form
             // it again here took the space twice. The window was then sized for three
             // lines while the control could only draw two, and the transcript quietly
             // lost its opening words off the top.
-            BottomGap = 10,
+            BottomGap = 6,
         };
 
         // How to finish, stated rather than assumed. Both ways out of a dictation
@@ -563,6 +652,9 @@ sealed class OverlayForm : Form
             Text = ""
         };
 
+        _topRule = new RuleLine { Dock = DockStyle.Top, Height = RULE_H };
+        _bottomRule = new RuleLine { Dock = DockStyle.Bottom, Height = RULE_H };
+
         _btnClose = new CloseCircle
         {
             Size = new Size(CLOSE_SIZE, CLOSE_SIZE),
@@ -571,8 +663,14 @@ sealed class OverlayForm : Form
         };
         _btnClose.Click += (_, _) => CloseClicked?.Invoke();
 
+        // Docked controls are laid out from the highest index DOWN, so this add
+        // order is the reverse of the order they appear in: status, rule, transcript,
+        // rule, hint. Add the hint before its rule and the rule lands on the wrong
+        // side of it.
         _panel.Controls.Add(_textLabel);
+        _panel.Controls.Add(_bottomRule);
         _panel.Controls.Add(_hintLabel);
+        _panel.Controls.Add(_topRule);
         _panel.Controls.Add(_statusLabel);
         // Parented to the gradient panel, not the form, so its transparent background
         // resolves to the gradient behind it rather than the form's flat colour.
@@ -583,7 +681,8 @@ sealed class OverlayForm : Form
         // Clicking the body means "I've finished speaking". A Click on a child Label or
         // Panel does not bubble to the Form, so every visible surface is wired
         // individually. The X button is deliberately excluded — it cancels instead.
-        foreach (var c in new Control[] { this, _panel, _statusLabel, _textLabel, _hintLabel })
+        foreach (var c in new Control[] { this, _panel, _statusLabel, _textLabel,
+                                          _hintLabel, _topRule, _bottomRule })
         {
             c.Cursor = Cursors.Hand;
             c.Click += (_, _) => BodyClicked?.Invoke();
@@ -799,12 +898,18 @@ sealed class OverlayForm : Form
         // Blended rather than a fixed grey because the user chooses both colours, so
         // any constant would be invisible against some combinations and glaring
         // against others.
-        _hintLabel.ForeColor = Color.FromArgb(
-            (s.TextColor.R * 3 + bg.R) / 4,
-            (s.TextColor.G * 3 + bg.G) / 4,
-            (s.TextColor.B * 3 + bg.B) / 4);
-        _hintLabel.Font = new Font("Segoe UI", Math.Max(8.25f, s.OverlayFontSize - 2f),
-                                   FontStyle.Regular);
+        // The hint is the accent colour, at the transcript's own size and semibold.
+        // It was previously a dimmed blend of the text colour two points smaller,
+        // which read as a footnote of the transcript rather than as the app telling
+        // you how to finish - and the two ran together on a long dictation.
+        _hintLabel.ForeColor = s.StatusColor;
+        _hintBaseFontSize = Math.Clamp(s.OverlayFontSize, 8.25f, 24f);
+        FitHint();
+
+        _topRule.LineColor = s.StatusColor;
+        _bottomRule.LineColor = s.StatusColor;
+        _topRule.Invalidate();
+        _bottomRule.Invalidate();
     }
 
     // ------------------------------------------------------------------ sizing
@@ -838,6 +943,7 @@ sealed class OverlayForm : Form
         // tuned. Leaving BottomGap out made the window exactly BottomGap too short,
         // which is enough to lose a whole line off the top of the transcript.
         int chromeH = PAD_TOP + PAD_BOTTOM + STATUS_H + HINT_H
+                      + _topRule.Height + _bottomRule.Height
                       + _textLabel.TopGap + _textLabel.BottomGap;
         int maxWindow = Math.Max(MIN_HEIGHT, (int)(wa.Height * 0.6));
         maxTextHeight = maxWindow - chromeH;
@@ -891,6 +997,44 @@ sealed class OverlayForm : Form
         _hintLabel.Text = keywordEnabled && !string.IsNullOrWhiteSpace(keyword)
             ? $"Click anywhere, or say \u201c{keyword.Trim()}\u201d, to finish"
             : "Click anywhere to finish";
+        FitHint();
+    }
+
+    private float _hintBaseFontSize = 9f;
+    private Font _hintFont;
+
+    /// <summary>
+    /// Sizes the hint to the widest font that still fits on one line.
+    ///
+    /// A fixed size cannot be safe here: the keyword is user-configurable, so the
+    /// sentence has no bounded length, and the hint is the only place the app says
+    /// how to finish - silently clipping it to "Click anywhere, or say" is worse
+    /// than rendering it a point smaller.
+    /// </summary>
+    private void FitHint()
+    {
+        string text = _hintLabel.Text ?? "";
+        if (text.Length == 0) return;
+
+        int avail = (_hintLabel.Width > 20 ? _hintLabel.Width : Width - PAD_H * 2) - 8;
+
+        for (float size = _hintBaseFontSize; size >= 8.25f; size -= 0.25f)
+        {
+            var f = new Font("Segoe UI", size, FontStyle.Bold);
+            int w = TextRenderer.MeasureText(text, f).Width;
+            if (w <= avail || size - 0.25f < 8.25f)
+            {
+                // Only ever dispose a font this method created. _hintLabel.Font falls
+                // back to the parent's ambient font when none was assigned, and
+                // disposing that takes the font out from under every other control.
+                var old = _hintFont;
+                _hintFont = f;
+                _hintLabel.Font = f;
+                old?.Dispose();
+                return;
+            }
+            f.Dispose();
+        }
     }
 
     private int _heightFloor = MIN_HEIGHT;
@@ -1511,6 +1655,13 @@ sealed class TrayApp : ApplicationContext
     private DateTime _lastTrayClick = DateTime.MinValue;
     private volatile bool _manualStopOnly;
     private AudioRecorder? _activeRecorder;
+    private WakeWordListener? _wake;
+
+    /// <summary>
+    /// Words the user had already spoken after the wake phrase, carried into the
+    /// dictation that phrase started. Consumed once by RunPipeline.
+    /// </summary>
+    private string _wakeCarryOver = "";
 
     private const int HOTKEY_ID = 1;
     private const int HOTKEY_ESCAPE = 2;
@@ -1590,6 +1741,10 @@ sealed class TrayApp : ApplicationContext
 
         Log.Write("APP LAUNCH", AppVersion.Current);
         PlaySound(_settings.SoundStartPath);
+
+        // Last, so the microphone is only taken once everything that might fail during
+        // construction has already succeeded.
+        SyncWakeListener();
     }
 
     // Rebuilt whenever the theme changes: the renderer reads Theme at paint time, but
@@ -1625,6 +1780,7 @@ sealed class TrayApp : ApplicationContext
         {
             HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ID);
             HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ESCAPE);
+            _wake?.Dispose();
             LocalLlmHost.Stop();
             LocalWhisper.Unload();
             _trayIcon.Visible = false; Application.Exit();
@@ -1684,6 +1840,7 @@ sealed class TrayApp : ApplicationContext
         _settings = s;
         _overlay.ApplyColors(s);
         _trayIcon.ContextMenuStrip = BuildMenu();
+        SyncWakeListener();
     }
 
     private void OpenGuide() => Ui.WpfHost.Show(() => new Ui.GuideWindow());
@@ -1775,7 +1932,14 @@ sealed class TrayApp : ApplicationContext
                 // RegisterHotKey/UnregisterHotKey are thread-affine to the window's message
                 // queue — must run on the UI thread, not this background Task.Run thread,
                 // or the OS-level registration silently never releases.
-                try { _overlay.BeginInvoke(new Action(() => HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ESCAPE))); }
+                try { _overlay.BeginInvoke(new Action(() =>
+                {
+                    HotkeyWindow.UnregisterHotKey(_hotkeyWindow.Handle, HOTKEY_ESCAPE);
+                    // The cycle is over and the microphone is free, so start listening
+                    // again. On the UI thread with the unregister, because both have to
+                    // happen after _isRecording has gone false for Phase to read Idle.
+                    SyncWakeListener();
+                })); }
                 catch { }
             }
         });
@@ -1881,6 +2045,61 @@ sealed class TrayApp : ApplicationContext
                 Log.Write("WARM-UP-FAILED", $"{ex.GetType().Name}: {ex.Message}");
             }
         });
+    }
+
+    // ------------------------------------------------------------- wake phrase
+
+    /// <summary>
+    /// Brings the always-on listener into line with the current settings. Safe to
+    /// call at any time: it is how the Settings window's live-apply reaches this
+    /// feature, as well as how launch starts it.
+    /// </summary>
+    private void SyncWakeListener()
+    {
+        bool wanted = _settings.WakeWordEnabled && Phase == DictationPhase.Idle;
+
+        if (!wanted)
+        {
+            _wake?.Stop();
+            return;
+        }
+
+        if (_wake is null)
+        {
+            _wake = new WakeWordListener(_settings.InputDeviceIndex, _settings.WakeWord);
+            _wake.Heard += OnWakePhraseHeard;
+        }
+        else
+        {
+            _wake.SetPhrase(_settings.WakeWord);
+        }
+
+        if (!_wake.IsRunning) _wake.Start();
+    }
+
+    /// <summary>
+    /// The phrase was heard. Raised on a thread-pool thread, so everything here is
+    /// marshalled to the UI thread before it touches dictation: StartDictation
+    /// registers a global hotkey, and RegisterHotKey is thread-affine to the hotkey
+    /// window's message queue (HANDOVER.md 9.1). Calling it from here directly would
+    /// fail silently and leak the registration.
+    /// </summary>
+    private void OnWakePhraseHeard(string spokenAfterPhrase)
+    {
+        if (!_overlay.IsHandleCreated || _overlay.IsDisposed) return;
+
+        try
+        {
+            _overlay.BeginInvoke(() =>
+            {
+                if (Phase != DictationPhase.Idle) return;   // already busy; ignore
+                _wakeCarryOver = spokenAfterPhrase ?? "";
+                _wake?.Stop();                              // release the mic for the recorder
+                ToggleDictation();
+            });
+        }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
     }
 
     private async Task RunPipeline()
@@ -2445,6 +2664,18 @@ sealed class TrayApp : ApplicationContext
             PlaySound(_settings.SoundErrorPath);
             _overlay.SetStatus("\u274C No text returned");
             await Task.Delay(1500); _overlay.HideOverlay(); return;
+        }
+
+        // Words spoken between the wake phrase and the recorder opening the device.
+        // The listener heard them; the recorder never did, because it did not exist
+        // yet. Prepending them is safe from duplication: the recorder's buffer starts
+        // empty at the moment the listener releases the microphone, so the two
+        // recordings cannot overlap.
+        if (_wakeCarryOver.Length > 0)
+        {
+            Log.Write("WAKE-CARRYOVER", JsonSerializer.Serialize(_wakeCarryOver));
+            raw = _wakeCarryOver.TrimEnd() + " " + raw.TrimStart();
+            _wakeCarryOver = "";
         }
 
         Log.Write("PREVIEW-COST",

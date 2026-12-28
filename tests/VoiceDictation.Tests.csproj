@@ -29,6 +29,7 @@
   <ItemGroup>
     <Compile Include="..\MessageFormatter.cs" Link="MessageFormatter.cs" />
     <Compile Include="..\StopKeyword.cs" Link="StopKeyword.cs" />
+    <Compile Include="..\WakeWord.cs" Link="WakeWord.cs" />
     <Compile Include="..\SpeechIdleTracker.cs" Link="SpeechIdleTracker.cs" />
   </ItemGroup>
 

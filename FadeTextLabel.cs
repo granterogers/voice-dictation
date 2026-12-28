@@ -30,7 +30,24 @@ internal sealed class FadeTextLabel : Control
     {
         public string Text;
         public long Appeared;      // Environment.TickCount64 when it first appeared
+        public bool IsBreak;       // a paragraph boundary, not a word: occupies space, draws nothing
     }
+
+    /// <summary>
+    /// The token that stands in for a paragraph break in the word stream.
+    ///
+    /// A break has to be a token rather than a property of the word after it, because
+    /// the diff in SetText compares token lists position by position: a break that
+    /// appears between two unchanged words must register as a change at that point,
+    /// not silently alter a word that otherwise matches.
+    ///
+    /// U+2029 (PARAGRAPH SEPARATOR) is used rather than "\n" so it can never collide
+    /// with a token produced by splitting real text on whitespace.
+    /// </summary>
+    private const string ParagraphMark = "\u2029";
+
+    /// <summary>Extra vertical space a paragraph break adds, as a fraction of a line.</summary>
+    private const float ParagraphGapRatio = 0.55f;
 
     private readonly List<Word> _words = new();
     private readonly System.Windows.Forms.Timer _fade;
@@ -93,25 +110,26 @@ internal sealed class FadeTextLabel : Control
         var incoming = Tokenise(text ?? "");
         long now = Environment.TickCount64;
 
-        int shared = 0;
-        while (shared < incoming.Count && shared < _words.Count
-               && string.Equals(_words[shared].Text, incoming[shared], StringComparison.Ordinal))
-            shared++;
+        // Two indices, not one: skipping marks unevenly means the matched prefix can
+        // be a different length in each list, and the old single `shared` silently
+        // indexed both.
+        var (keep, from) = SharedPrefix(incoming);
 
         // Everything past the common prefix is re-made, so a revised word animates.
-        if (_words.Count > shared) _words.RemoveRange(shared, _words.Count - shared);
+        if (_words.Count > keep) _words.RemoveRange(keep, _words.Count - keep);
 
-        int incomingNew = incoming.Count - shared;
+        int incomingNew = incoming.Count - from;
         double perWord = incomingNew > 0
             ? Math.Min(StaggerMs, MaxBurstMs / (double)incomingNew)
             : 0;
 
         int fresh = 0;
-        for (int i = shared; i < incoming.Count; i++)
+        for (int i = from; i < incoming.Count; i++)
         {
             _words.Add(new Word
             {
                 Text = incoming[i],
+                IsBreak = incoming[i] == ParagraphMark,
                 Appeared = now + (long)(fresh * perWord),
             });
             fresh++;
@@ -119,6 +137,54 @@ internal sealed class FadeTextLabel : Control
 
         if (fresh > 0 && !_fade.Enabled) _fade.Start();
         Invalidate();
+    }
+
+    /// <summary>
+    /// How many leading tokens of <paramref name="incoming"/> match what is already
+    /// on screen. Everything past this point is rebuilt and re-fades.
+    ///
+    /// Paragraph marks make this harder than it looks. The formatter starts a new
+    /// paragraph every third sentence, so the moment a fourth sentence arrives a
+    /// ParagraphMark is INSERTED in the middle of text the user is already reading.
+    /// A strict position-by-position comparison stops dead at that insertion, so the
+    /// whole remainder of the transcript is discarded and fades in again - a visible
+    /// flash every few sentences, exactly the flicker this control exists to avoid.
+    /// </summary>
+    /// <returns>
+    /// Keep: how many on-screen tokens survive. From: where to start reading
+    /// <paramref name="incoming"/>. They differ whenever the two lists disagree about
+    /// how many paragraph marks the matched run contains.
+    /// </returns>
+    private (int Keep, int From) SharedPrefix(List<string> incoming)
+    {
+        // Marks are skipped on both sides, so only real words are compared. A mark
+        // appearing (or moving) between two unchanged words therefore does not end
+        // the run, and the text already on screen keeps its position and opacity -
+        // the gap simply opens up around it.
+        //
+        // The cost is that a mark which is REMOVED also goes unnoticed, leaving a gap
+        // on screen that the formatter no longer wants. That is the right trade: a
+        // stale gap is invisible to a reader, and re-fading forty words is not.
+        int i = 0, j = 0;
+
+        while (true)
+        {
+            while (i < _words.Count && _words[i].IsBreak) i++;
+            while (j < incoming.Count && incoming[j] == ParagraphMark) j++;
+
+            if (i >= _words.Count || j >= incoming.Count) break;
+            if (!string.Equals(_words[i].Text, incoming[j], StringComparison.Ordinal)) break;
+            i++; j++;
+        }
+
+        // The answer indexes `incoming`, and must not stop short of a mark that is
+        // already matched by everything around it: trailing marks are absorbed so a
+        // break at the very end of the settled text is not rebuilt every pass.
+        while (j < incoming.Count && incoming[j] == ParagraphMark
+               && i < _words.Count && _words[i].IsBreak)
+        { i++; j++; }
+
+        return (i, j);
     }
 
     public void Clear()
@@ -129,10 +195,32 @@ internal sealed class FadeTextLabel : Control
     }
 
     /// <summary>The whole transcript, for measurement by the owning form.</summary>
-    public string FullText => string.Join(" ", _words.Select(w => w.Text));
+    public string FullText => string.Join(" ",
+        _words.Select(w => w.IsBreak ? "\n\n" : w.Text)).Replace(" \n\n ", "\n\n");
 
-    private static List<string> Tokenise(string text) =>
-        text.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).ToList();
+    /// <summary>
+    /// Splits into drawable words, KEEPING paragraph boundaries as explicit tokens.
+    ///
+    /// The previous one line - text.Split((char[])null, RemoveEmptyEntries) - split on
+    /// every whitespace character, newlines included, so the blank lines the formatter
+    /// had already produced were destroyed here and the preview rendered one unbroken
+    /// block. The pasted result had paragraphs the whole time, because the clipboard
+    /// never passes through this control.
+    /// </summary>
+    private static List<string> Tokenise(string text)
+    {
+        var tokens = new List<string>();
+        var blocks = System.Text.RegularExpressions.Regex.Split(text ?? "", @"\n\s*\n");
+
+        foreach (var block in blocks)
+        {
+            var words = block.Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            if (words.Length == 0) continue;
+            if (tokens.Count > 0) tokens.Add(ParagraphMark);
+            tokens.AddRange(words);
+        }
+        return tokens;
+    }
 
     private void StepFade()
     {
@@ -179,11 +267,27 @@ internal sealed class FadeTextLabel : Control
                      - g.MeasureString("ii", Font, int.MaxValue, StringFormat.GenericTypographic).Width;
         if (spaceW <= 0.5f) spaceW = Font.Size * 0.3f;   // last resort, never zero
 
+        float paragraphGap = lineH * ParagraphGapRatio;
+
         float x = 0, y = 0;
+        // Where each line begins, and the y it begins at. The y is tracked rather than
+        // recomputed as index * lineH, because a paragraph gap makes lines unevenly
+        // spaced and the trim below has to shift by real distance, not line count.
         var lineStarts = new List<int> { 0 };
+        var lineYs = new List<float> { 0f };
 
         foreach (var w in _words)
         {
+            if (w.IsBreak)
+            {
+                // Close the current line even if it is part-full, then add the gap.
+                if (x > 0) { x = 0; y += lineH; }
+                y += paragraphGap;
+                lineStarts.Add(placed.Count);
+                lineYs.Add(y);
+                continue;
+            }
+
             float ww = g.MeasureString(w.Text, Font, int.MaxValue, StringFormat.GenericTypographic).Width;
 
             if (x > 0 && x + ww > width)
@@ -191,6 +295,7 @@ internal sealed class FadeTextLabel : Control
                 x = 0;
                 y += lineH;
                 lineStarts.Add(placed.Count);
+                lineYs.Add(y);
             }
 
             placed.Add(new Placed(w, x, y));
@@ -202,12 +307,14 @@ internal sealed class FadeTextLabel : Control
         // Drop whole lines from the top until it fits, then shift the rest up.
         if (maxHeight > 0 && neededHeight > maxHeight)
         {
-            int dropLines = (int)Math.Ceiling((neededHeight - maxHeight) / lineH);
-            dropLines = Math.Min(dropLines, Math.Max(0, lineStarts.Count - 1));
-            if (dropLines > 0)
+            int drop = 0;
+            while (drop + 1 < lineYs.Count && neededHeight - lineYs[drop] > maxHeight)
+                drop++;
+
+            if (drop > 0)
             {
-                int from = lineStarts[dropLines];
-                float shift = dropLines * lineH;
+                int from = lineStarts[drop];
+                float shift = lineYs[drop];
                 placed = placed.Skip(from)
                                .Select(p => new Placed(p.Word, p.X, p.Y - shift))
                                .ToList();

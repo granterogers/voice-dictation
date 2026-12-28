@@ -56,20 +56,42 @@ internal static class StopKeyword
     /// either content or a command the user has already spoken past.
     /// </summary>
     public static int FindCommand(string transcript, string keyword)
+        => FindCommandSpan(transcript, keyword).Start;
+
+    /// <summary>
+    /// The span of words forming the stop command, or (-1, -1) if it was not spoken
+    /// as one. A multi-word phrase - "end dictation" - is one command, and removing
+    /// only its last word would leave "end" in the message.
+    ///
+    /// The words must be CONSECUTIVE here, unlike WakeWord, which tolerates a filler
+    /// between them. The two fail in opposite directions: a wake phrase that misses
+    /// costs a repeat, while a stop phrase that fires on "...we should end dictation
+    /// of these meetings" truncates a message the user then has to retype. Strictness
+    /// belongs on the side where a mistake destroys work.
+    /// </summary>
+    public static (int Start, int End) FindCommandSpan(string transcript, string keyword)
     {
         if (string.IsNullOrWhiteSpace(transcript) || string.IsNullOrWhiteSpace(keyword))
-            return -1;
+            return (-1, -1);
 
         var words = Tokenise(transcript);
-        var target = Normalise(keyword);
-        if (target.Length == 0) return -1;
+        var target = (keyword ?? "")
+            .Split((char[])null, StringSplitOptions.RemoveEmptyEntries)
+            .Select(Normalise)
+            .Where(w => w.Length > 0)
+            .ToList();
 
-        for (int i = words.Count - 1; i >= 0; i--)
-        {
-            if (words[i].Word != target) continue;
-            return IsCommandPosition(words, i) ? i : -1;
-        }
-        return -1;
+        if (target.Count == 0 || words.Count < target.Count) return (-1, -1);
+
+        // Anchored at the very end, for the reason IsCommandPosition gives. For a
+        // one-word keyword this is exactly the old behaviour: scanning backwards for
+        // the last occurrence and requiring it to be the final word is the same test.
+        int start = words.Count - target.Count;
+        for (int k = 0; k < target.Count; k++)
+            if (words[start + k].Word != target[k]) return (-1, -1);
+
+        if (!IsCommandPosition(words, words.Count - 1)) return (-1, -1);
+        return (start, words.Count - 1);
     }
 
     /// <summary>
@@ -108,14 +130,15 @@ internal static class StopKeyword
     {
         if (string.IsNullOrEmpty(transcript)) return transcript;
 
-        int index = FindCommand(transcript, keyword);
-        if (index < 0) return transcript;
+        var (first, last) = FindCommandSpan(transcript, keyword);
+        if (first < 0) return transcript;
 
         var words = Tokenise(transcript);
-        var (_, start, length) = words[index];
+        int start = words[first].Start;
+        int end = words[last].Start + words[last].Length;
 
         var before = transcript.Substring(0, start).TrimEnd();
-        var after = transcript.Substring(start + length).TrimStart();
+        var after = transcript.Substring(end).TrimStart();
 
         // The recogniser attaches the sentence's punctuation to the command word
         // ("...for the install transcribe."), so removing the word takes the full stop

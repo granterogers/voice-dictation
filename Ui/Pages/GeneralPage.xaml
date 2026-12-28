@@ -100,6 +100,34 @@
                         AutomationProperties.Name="The word to listen for" />
         </ui:CardControl>
 
+        <!-- The wake phrase pair. Placed after the stop word because the two are the
+             same idea at opposite ends of a dictation, and reading them together is
+             how the defaults ("start dictation" / "end dictation") make sense. -->
+        <ui:CardControl Icon="{ui:SymbolIcon MicSparkle24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Start by speaking" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Listen for a phrase at any time and begin dictating when you say it. This keeps the microphone on while you work, and needs a speech model installed on this PC — nothing is sent anywhere." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ui:ToggleSwitch x:Name="WakeOn" Checked="WakeToggled" Unchecked="WakeToggled"
+                             AutomationProperties.Name="Start by speaking" />
+        </ui:CardControl>
+
+        <ui:CardControl x:Name="WakeCard" Icon="{ui:SymbolIcon Comment24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="The phrase to start on" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="Two or three words you would never say by chance. A single word will fire by accident." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ui:TextBox x:Name="WakeBox" Width="200" MaxLength="48"
+                        TextChanged="WakeChanged"
+                        AutomationProperties.Name="The phrase to start on" />
+        </ui:CardControl>
+
         <ui:CardControl Icon="{ui:SymbolIcon Mic24}">
             <ui:CardControl.Header>
                 <StackPanel>
