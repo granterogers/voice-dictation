@@ -558,13 +558,15 @@ sealed class OverlayForm : Form
     // The window grows UPWARDS as the transcript gets longer: the bottom edge is
     // pinned and the top edge rises, so it never creeps over the taskbar or shifts
     // sideways. Growth is eased rather than stepped so it reads as a slide.
-    private const int MIN_HEIGHT = 150;
+    private const int MIN_HEIGHT = 142;
     private const int PAD_H = 16;
     // Breathing room. These were tuned when the overlay held a title and a block of
     // text and nothing else; adding the hint line underneath left the transcript
     // pinched between the two with no margin either side of it.
     private const int PAD_TOP = 12;
-    private const int PAD_BOTTOM = 14;
+    // Small, because the hint strip below already carries its own margin: the two
+    // stacked left the hint floating well clear of the bottom edge.
+    private const int PAD_BOTTOM = 6;
     private const int CLOSE_SIZE = 34;
 
     // The title row and the close circle share this height so their vertical centres
@@ -575,9 +577,15 @@ sealed class OverlayForm : Form
     // A rule now carries most of the separation that these gaps used to provide, so
     // they are smaller than they were: the divider plus a small gap reads as more
     // deliberate than a large empty one, and keeps the window shorter.
-    private const int TITLE_GAP = 6;        // between the rule and the transcript
-    private const int HINT_H = 34;          // the hint's strip, including its own margin
-    private const int RULE_H = 15;          // the divider's strip; the line sits centred
+    private const int TITLE_GAP = 2;        // between the rule and the transcript
+    private const int HINT_H = 30;          // the hint's strip, including its own margin
+
+    // The two dividers are NOT the same height. The top one separates the title row
+    // and the close button from the transcript and needs room on both sides of it,
+    // or the line sits hard under the X. The bottom one divides two blocks of text
+    // that already have their own margins, so the same figure there is just a hole.
+    private const int TOP_RULE_H = 24;
+    private const int BOTTOM_RULE_H = 14;
 
 
 
@@ -652,8 +660,8 @@ sealed class OverlayForm : Form
             Text = ""
         };
 
-        _topRule = new RuleLine { Dock = DockStyle.Top, Height = RULE_H };
-        _bottomRule = new RuleLine { Dock = DockStyle.Bottom, Height = RULE_H };
+        _topRule = new RuleLine { Dock = DockStyle.Top, Height = TOP_RULE_H };
+        _bottomRule = new RuleLine { Dock = DockStyle.Bottom, Height = BOTTOM_RULE_H };
 
         _btnClose = new CloseCircle
         {
@@ -994,46 +1002,70 @@ sealed class OverlayForm : Form
     {
         if (InvokeRequired) { Invoke(() => SetHint(keywordEnabled, keyword)); return; }
 
-        _hintLabel.Text = keywordEnabled && !string.IsNullOrWhiteSpace(keyword)
-            ? $"Click anywhere, or say \u201c{keyword.Trim()}\u201d, to finish"
-            : "Click anywhere to finish";
+        var word = keyword?.Trim();
+
+        _hintPhrasings = keywordEnabled && !string.IsNullOrWhiteSpace(word)
+            ? new[]
+              {
+                  $"Click anywhere, or say \u201c{word}\u201d, to finish",
+                  $"Click, or say \u201c{word}\u201d, to finish",
+                  $"Click or say \u201c{word}\u201d",
+                  "Click to finish",
+              }
+            : new[] { "Click anywhere to finish", "Click to finish" };
+
         FitHint();
     }
 
     private float _hintBaseFontSize = 9f;
     private Font _hintFont;
+    private string[] _hintPhrasings = { "" };
 
     /// <summary>
-    /// Sizes the hint to the widest font that still fits on one line.
+    /// Picks the fullest wording of the hint that fits on one line, and only shrinks
+    /// the type when even the shortest will not.
     ///
-    /// A fixed size cannot be safe here: the keyword is user-configurable, so the
-    /// sentence has no bounded length, and the hint is the only place the app says
-    /// how to finish - silently clipping it to "Click anywhere, or say" is worse
-    /// than rendering it a point smaller.
+    /// Dropping WORDS before dropping POINTS, because the hint has to stay legible -
+    /// it is the only place the app says how to finish - and because its length is
+    /// not bounded: the keyword is user-configurable, so "say X to finish" can be any
+    /// width at all. The previous version only shrank the font, hit its 8.25pt floor
+    /// with a two-word keyword, and rendered "...to" with "finish" off the edge.
     /// </summary>
     private void FitHint()
     {
-        string text = _hintLabel.Text ?? "";
-        if (text.Length == 0) return;
+        if (_hintPhrasings.Length == 0) return;
 
         int avail = (_hintLabel.Width > 20 ? _hintLabel.Width : Width - PAD_H * 2) - 8;
 
-        for (float size = _hintBaseFontSize; size >= 8.25f; size -= 0.25f)
+        foreach (var phrasing in _hintPhrasings)
+            if (Measure(phrasing, _hintBaseFontSize) <= avail)
+            { Apply(phrasing, _hintBaseFontSize); return; }
+
+        // Nothing fits at full size. Shrink the shortest wording rather than clip it.
+        var shortest = _hintPhrasings[_hintPhrasings.Length - 1];
+        for (float size = _hintBaseFontSize - 0.25f; size >= 8.25f; size -= 0.25f)
+            if (Measure(shortest, size) <= avail)
+            { Apply(shortest, size); return; }
+
+        Apply(shortest, 8.25f);
+
+        int Measure(string t, float size)
         {
-            var f = new Font("Segoe UI", size, FontStyle.Bold);
-            int w = TextRenderer.MeasureText(text, f).Width;
-            if (w <= avail || size - 0.25f < 8.25f)
-            {
-                // Only ever dispose a font this method created. _hintLabel.Font falls
-                // back to the parent's ambient font when none was assigned, and
-                // disposing that takes the font out from under every other control.
-                var old = _hintFont;
-                _hintFont = f;
-                _hintLabel.Font = f;
-                old?.Dispose();
-                return;
-            }
-            f.Dispose();
+            using var f = new Font("Segoe UI", size, FontStyle.Bold);
+            return TextRenderer.MeasureText(t, f).Width;
+        }
+
+        void Apply(string t, float size)
+        {
+            _hintLabel.Text = t;
+
+            // Only ever dispose a font this method created. _hintLabel.Font falls back
+            // to the parent's ambient font when none was assigned, and disposing that
+            // takes the font out from under every other control.
+            var old = _hintFont;
+            _hintFont = new Font("Segoe UI", size, FontStyle.Bold);
+            _hintLabel.Font = _hintFont;
+            old?.Dispose();
         }
     }
 

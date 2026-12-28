@@ -38,14 +38,14 @@ internal static class OverlayRenderCheck
 
             // Just started: status only, no transcript yet.
             Shoot(settings, outDir, $"overlay-{theme}-empty.png",
-                  "\U0001F3A4 Listening...", null, true, "transcribe");
+                  "\U0001F3A4 Listening...", null, true, "end dictation");
 
             // Mid-dictation, the state the user actually looks at.
             Shoot(settings, outDir, $"overlay-{theme}-speaking.png",
                   "\U0001F3A4 Listening...",
                   "Hi Chris, hope you had a good weekend. I wanted to check whether you "
                   + "had a chance to review the panel yield numbers I sent over.",
-                  true, "transcribe");
+                  true, "end dictation");
 
             // A LONG dictation, which is where this has actually broken: the window
             // must grow to its ceiling, keep the most recent words, and never let the
@@ -60,13 +60,13 @@ internal static class OverlayRenderCheck
                   + "that we revisit the template patterns before the next run, and if "
                   + "that does not settle it we can look at the processing station "
                   + "settings together. Let me know what suits you later in the week.",
-                  true, "transcribe");
+                  true, "end dictation");
 
             // Keyword turned off: the hint must not name a word that does nothing.
             Shoot(settings, outDir, $"overlay-{theme}-nokeyword.png",
                   "\U0001F3A4 Listening...",
                   "Checking the hint reads correctly with the spoken keyword disabled.",
-                  false, "transcribe");
+                  false, "end dictation");
 
             // Finished, with the flagged-as-suspect status.
             Shoot(settings, outDir, $"overlay-{theme}-done.png",
