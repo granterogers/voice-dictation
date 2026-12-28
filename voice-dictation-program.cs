@@ -191,6 +191,13 @@ class AppSettings
     // deserializes to false there, which is the right default for someone who never
     // asked for it: a word that silently cuts a recording short is a bad surprise.
     // A new install gets it on, because the keyword is why it exists.
+    /// <summary>
+    /// Use the GPU for transcription when one is usable. On by default: the fallback
+    /// to CPU is automatic, so the only cost of trying is a failed library load at
+    /// startup. Off is for diagnosing a suspected driver problem.
+    /// </summary>
+    public bool UseGpu { get; set; } = true;
+
     public string StopKeyword { get; set; } = global::StopKeyword.DefaultKeyword;
     public bool StopKeywordEnabled { get; set; } = true;
 
@@ -1332,20 +1339,33 @@ sealed class TrayApp : ApplicationContext
         return tcs.Task;
     }
 
-    // The on-screen preview transcribes only this much of the tail, so its cost stays
-    // flat however long the dictation runs.
+    // The on-screen preview transcribes only this much of the audio past the last
+    // committed point, so its cost stays flat however long the dictation runs.
     //
-    // The window length IS the refresh rate: the accurate model runs at roughly 2.7x
-    // realtime, so an eight-second window only yields a new preview every three
-    // seconds, which reads as the text lagging behind the speaker. Six keeps a
-    // sentence on screen while refreshing in a little over two.
-    private const double DisplayPreviewWindowSec = 6.0;
+    // The window length IS the refresh rate, and the refresh rate is what the user
+    // experiences as smoothness: text that lands every two seconds reads as the app
+    // lurching, the same text every half second reads as it keeping up.
+    //
+    // Measured on this machine, SmallEn transcribes 8s of speech in about 1s, so a
+    // five-second window costs roughly 600ms and the preview updates about twice a
+    // second. Shorter would refresh faster still, but leaves too little context
+    // either side of the settle margin below to commit anything.
+    //
+    // The GPU does NOT help here, which was worth measuring before relying on it. On
+    // a 77-second clip Vulkan beat the CPU by 1.36x; on a realistic 8-second one the
+    // two were identical to within 1% (996ms against 988ms). Whisper's per-chunk
+    // setup dominates at dictation lengths, so the transfer cost cancels the compute
+    // gain exactly. Long dictations still benefit, which is why the backend stays.
+    private const double DisplayPreviewWindowSec = 5.0;
 
     // How much of the end of a preview span is treated as still in flux. Whisper
     // re-reads a trailing word once the word after it exists, so committing right up
     // to the edge bakes in exactly the words most likely to change.
     private const double PreviewSettleSec = 1.2;
-    private const double DisplayPreviewIntervalSec = 1.5;
+    // A floor, not a target: a pass is started as soon as the previous one returns,
+    // so the real cadence is however fast the model manages. This only stops a very
+    // fast machine spinning on transcription it gains nothing from.
+    private const double DisplayPreviewIntervalSec = 0.35;
 
 
 
@@ -1384,6 +1404,10 @@ sealed class TrayApp : ApplicationContext
     public TrayApp()
     {
         _settings = AppSettings.Load();
+
+        // Must happen before the first model load - the backend order is read once,
+        // when the native library is resolved.
+        LocalWhisper.ConfigureBackend(_settings.UseGpu);
         InitTheme();
         // 30s was too short once recordings could run long: a big WAV upload plus Whisper
         // could exceed it, and the catch fell back to a partial live preview.

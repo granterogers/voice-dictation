@@ -250,6 +250,47 @@ internal static class LocalWhisper
     /// <summary>One transcribed span, with the audio times it covers.</summary>
     public readonly record struct Seg(string Text, double Start, double End);
 
+    private static int _backendReady;
+    private static string _backend = "cpu";
+
+    /// <summary>Which backend transcription is running on, for the log and the UI.</summary>
+    public static string Backend => _backend;
+
+    /// <summary>
+    /// Chooses the native backend, once, before the first model is loaded.
+    ///
+    /// The app shipped ONLY the CPU runtime until now, so every "is the GPU worth
+    /// it?" measurement was answering a question the app could not act on - there
+    /// was no GPU backend in the published build to select.
+    ///
+    /// Vulkan is tried first and the CPU is kept behind it, because the list is a
+    /// fallback chain: if the Vulkan native library cannot load - no driver, no
+    /// suitable device, a headless session - the loader moves down it silently and
+    /// transcription still works. That silence is also the trap. It is exactly how
+    /// forcing CUDA previously looked like it was working while running on the CPU,
+    /// so the chosen order is logged rather than assumed.
+    /// </summary>
+    public static void ConfigureBackend(bool useGpu)
+    {
+        if (Interlocked.Exchange(ref _backendReady, 1) == 1) return;
+
+        try
+        {
+            var order = new List<Whisper.net.LibraryLoader.RuntimeLibrary>();
+            if (useGpu) order.Add(Whisper.net.LibraryLoader.RuntimeLibrary.Vulkan);
+            order.Add(Whisper.net.LibraryLoader.RuntimeLibrary.Cpu);
+
+            Whisper.net.LibraryLoader.RuntimeOptions.RuntimeLibraryOrder = order;
+            _backend = useGpu ? "vulkan->cpu" : "cpu";
+            Log.Write("WHISPER-BACKEND", $"order: {string.Join(" -> ", order)}");
+        }
+        catch (Exception ex)
+        {
+            // Never fatal: the default order still transcribes.
+            Log.Write("WHISPER-BACKEND-FAILED", ex.GetType().Name + ": " + ex.Message);
+        }
+    }
+
     public static async Task<string> Transcribe(GgmlType type, byte[] wav, CancellationToken ct = default)
     {
         var segs = await TranscribeSegments(type, wav, ct).ConfigureAwait(false);
@@ -281,8 +322,8 @@ internal static class LocalWhisper
                 factory = WhisperFactory.FromPath(PathFor(type));
                 Factories[type] = factory;
                 Log.Write("WHISPER-MODEL",
-                    $"loaded {type} in {sw.ElapsedMilliseconds}ms, {ThreadCount} threads "
-                    + $"of {Environment.ProcessorCount} cores");
+                    $"loaded {type} in {sw.ElapsedMilliseconds}ms on {_backend}, "
+                    + $"{ThreadCount} threads of {Environment.ProcessorCount} cores");
             }
 
             using var processor = factory.CreateBuilder()

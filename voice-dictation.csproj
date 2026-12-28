@@ -28,6 +28,20 @@
     <!-- whisper.cpp in-process, for offline transcription. -->
     <PackageReference Include="Whisper.net" Version="1.9.1" />
     <PackageReference Include="Whisper.net.Runtime" Version="1.9.1" />
+    <!--
+      The Vulkan backend, so transcription can use the GPU.
+
+      Vulkan rather than CUDA deliberately. The CUDA backend additionally needs the
+      CUDA runtime itself - cudart64_*.dll and cublas64_*.dll - which is NOT in the
+      package and is not installed on a typical machine. That is why forcing CUDA
+      here previously appeared to work and silently ran on the CPU: the native
+      library failed to load and the loader moved quietly down its list.
+
+      Vulkan needs only vulkan-1.dll, which ships with every current GPU driver, so
+      it works on this machine and on a user's without a toolkit install. It also
+      runs on AMD and Intel GPUs, which CUDA does not.
+    -->
+    <PackageReference Include="Whisper.net.Runtime.Vulkan" Version="1.9.1" />
     <!-- Fluent controls for the Settings and Guide windows. The one dependency
          docs\UI-STYLE.md names, pinned to the version it names. -->
     <PackageReference Include="WPF-UI" Version="4.3.0" />
@@ -56,6 +70,23 @@
     <ItemGroup>
       <_WhisperNative Include="$(OutDir)runtimes\win-x64\*.dll" />
 
+      <!--
+        The Vulkan backend lands in runtimes\vulkan\win-x64, NOT runtimes\win-x64,
+        so the glob above does not see it and the published app would have had no GPU
+        backend at all - the same failure this target already exists to prevent, one
+        directory along. It keeps its own subfolder because that is where the loader
+        looks for it; flattening it beside the exe does NOT work.
+
+        win-x64 only. The package also carries a Linux .so, which would add 56MB to a
+        Windows-only app for nothing.
+      -->
+      <_WhisperVulkan Include="$(OutDir)runtimes\vulkan\win-x64\*.dll" />
+
+      <ResolvedFileToPublish Include="@(_WhisperVulkan)">
+        <RelativePath>runtimes\vulkan\win-x64\%(Filename)%(Extension)</RelativePath>
+        <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+      </ResolvedFileToPublish>
+
       <ResolvedFileToPublish Include="@(_WhisperNative)">
         <RelativePath>runtimes\win-x64\%(Filename)%(Extension)</RelativePath>
         <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
@@ -69,6 +100,10 @@
 
     <Error Condition="'@(_WhisperNative)' == ''"
            Text="Whisper native libraries were not found in $(OutDir)runtimes\win-x64. The published app would fail every offline transcription." />
+
+    <!-- A warning, not an error: a missing GPU backend costs speed, not function. -->
+    <Warning Condition="'@(_WhisperVulkan)' == ''"
+             Text="The Vulkan backend was not found in $(OutDir)runtimes\vulkan\win-x64. Transcription will run on the CPU." />
   </Target>
 
   <Target Name="SetVersionFromGitTag" BeforeTargets="GetAssemblyVersion;GenerateAssemblyInfo">
