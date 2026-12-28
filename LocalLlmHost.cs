@@ -176,6 +176,7 @@ internal static class LocalLlmHost
 
                 Log.Write("LLM-HOST", $"adopted existing server pid {existing.Pid} on {existing.BaseAddress}");
                 _endpoint = existing;
+                MarkUsed();
                 try { _proc = Process.GetProcessById(existing.Pid); JobLifetime.Adopt(_proc); } catch { }
                 return _endpoint;
             }
@@ -220,6 +221,7 @@ internal static class LocalLlmHost
                 if (await LocalLlm.IsReady(candidate, ct).ConfigureAwait(false))
                 {
                     _endpoint = candidate;
+                    MarkUsed();
                     Log.Write("LLM-HOST", $"ready on {candidate.BaseAddress} model={candidate.ModelName}");
                     return _endpoint;
                 }
@@ -243,6 +245,40 @@ internal static class LocalLlmHost
         try { if (_proc is { HasExited: false }) _proc.Kill(entireProcessTree: true); } catch { }
         _proc = null;
         _endpoint = null;
+    }
+
+    /// <summary>
+    /// When the server was last known to be wanted. Updated by EnsureRunning and by
+    /// the app at the start and end of every dictation, so an idle shutdown measures
+    /// time since the user last needed cleanup rather than time since the process
+    /// started.
+    /// </summary>
+    public static DateTime LastUsedUtc { get; private set; } = DateTime.UtcNow;
+
+    public static void MarkUsed() => LastUsedUtc = DateTime.UtcNow;
+
+    public static bool IsRunning => _proc is { HasExited: false } || _endpoint is not null;
+
+    /// <summary>
+    /// Shuts the server down when it has gone unused for <paramref name="idleMinutes"/>.
+    ///
+    /// The model sits on roughly 1.5 GB of resident memory at 0% CPU between
+    /// dictations, which is the single largest thing this app holds and the only one
+    /// that buys nothing while idle. Reloading costs about 4.6 seconds, and the app
+    /// hides that by starting the server when a dictation BEGINS rather than when
+    /// cleanup needs it - the user is speaking throughout, and nothing they can see
+    /// depends on this process.
+    /// </summary>
+    /// <returns>True if it was shut down by this call.</returns>
+    public static bool StopIfIdle(int idleMinutes)
+    {
+        if (idleMinutes <= 0 || !IsRunning) return false;
+        if ((DateTime.UtcNow - LastUsedUtc).TotalMinutes < idleMinutes) return false;
+
+        Log.Write("LLM-HOST-IDLE",
+            $"unused for {idleMinutes}min - releasing the model to free memory");
+        Stop();
+        return true;
     }
 
     private static int FreePort()

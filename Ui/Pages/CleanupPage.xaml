@@ -41,5 +41,20 @@
                 </StackPanel>
             </StackPanel>
         </Border>
+
+        <!-- Memory, not behaviour. Worth a control because the right answer depends
+             on how the machine is used: a laptop short of RAM wants a short timeout,
+             a workstation may want none at all. -->
+        <ui:CardControl Icon="{ui:SymbolIcon Timer24}">
+            <ui:CardControl.Header>
+                <StackPanel>
+                    <TextBlock Style="{StaticResource RowTitle}" Text="Release the model when idle" />
+                    <TextBlock Style="{StaticResource RowCaption}"
+                               Text="The cleanup model holds about 1.5 GB while it waits. Releasing it gives that back, and it reloads while you speak, so you should not notice." />
+                </StackPanel>
+            </ui:CardControl.Header>
+            <ComboBox x:Name="IdleBox" MinWidth="160" SelectionChanged="IdleChanged"
+                      AutomationProperties.Name="Release the model when idle" />
+        </ui:CardControl>
     </StackPanel>
 </Page>

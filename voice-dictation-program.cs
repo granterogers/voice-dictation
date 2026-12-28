@@ -240,6 +240,18 @@ class AppSettings
     /// </summary>
     public string WakeWord { get; set; } = global::WakeWord.DefaultStartPhrase;
 
+    /// <summary>
+    /// Release the local cleanup model after this many minutes without a dictation.
+    /// 0 never releases it.
+    ///
+    /// It holds roughly 1.5 GB resident at 0% CPU between dictations - the largest
+    /// thing this app keeps and the only one that buys nothing while idle. Reloading
+    /// costs about 4.6 seconds, which the app hides by starting the server when a
+    /// dictation BEGINS: the user speaks for longer than that, and nothing visible
+    /// during dictation depends on this process.
+    /// </summary>
+    public int LlmIdleMinutes { get; set; } = 15;
+
     // Light/dark for every window, including the overlay. This stays the *effective*
     // mode — the overlay and tray menu read it directly and know nothing about
     // following Windows — while ThemeMode records what the user actually chose.
@@ -1692,6 +1704,7 @@ sealed class TrayApp : ApplicationContext
     private volatile bool _manualStopOnly;
     private AudioRecorder? _activeRecorder;
     private WakeWordListener? _wake;
+    private System.Windows.Forms.Timer? _idleSweep;
 
     /// <summary>
     /// Words the user had already spoken after the wake phrase, carried into the
@@ -1777,6 +1790,17 @@ sealed class TrayApp : ApplicationContext
 
         Log.Write("APP LAUNCH", AppVersion.Current);
         PlaySound(_settings.SoundStartPath);
+
+        // Checked once a minute rather than scheduled for the exact moment: the
+        // deadline moves every time a dictation happens, and a timer that is reset
+        // from several places is how a shutdown fires during a dictation.
+        _idleSweep = new System.Windows.Forms.Timer { Interval = 60_000 };
+        _idleSweep.Tick += (_, _) =>
+        {
+            if (Phase != DictationPhase.Idle) return;
+            LocalLlmHost.StopIfIdle(_settings.LlmIdleMinutes);
+        };
+        _idleSweep.Start();
 
         // Last, so the microphone is only taken once everything that might fail during
         // construction has already succeeded.
@@ -1951,6 +1975,32 @@ sealed class TrayApp : ApplicationContext
 
     private void StartDictation()
     {
+        // Load the cleanup model NOW, alongside the recording, not when the cleanup
+        // step reaches for it. A cold start is about 4.6 seconds and the user is
+        // about to speak for longer than that, so the wait disappears into time they
+        // were spending anyway. Fire and forget: nothing here waits on it, and
+        // Polish() already degrades to the raw transcript if it is not ready.
+        if (_settings.OfflineMode)
+        {
+            LocalLlmHost.MarkUsed();
+            if (!LocalLlmHost.IsRunning
+                && (LocalLlmHost.CanRunWithoutDownloading || LocalLlmHost.HasPreferredModel()))
+            {
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        var ep = await LocalLlmHost.EnsureRunning().ConfigureAwait(false);
+                        if (ep is not null) LocalLlm.PrimeInBackground(ep, _settings.PolishPrompt);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Write("LLM-PRELOAD-FAILED", $"{ex.GetType().Name}: {ex.Message}");
+                    }
+                });
+            }
+        }
+
         _isRecording = true;
         _cancelRequested = false;
         _donePlayed = false;
