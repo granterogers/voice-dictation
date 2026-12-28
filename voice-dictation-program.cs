@@ -1005,11 +1005,15 @@ sealed class OverlayForm : Form
         var word = keyword?.Trim();
 
         _hintPhrasings = keywordEnabled && !string.IsNullOrWhiteSpace(word)
+            // "Anywhere" is the part that teaches something - that the whole window
+            // is the target, not just the X - so it is the last word to go, not the
+            // first. The comma before "to finish" is dropped ahead of it.
             ? new[]
               {
                   $"Click anywhere, or say \u201c{word}\u201d, to finish",
-                  $"Click, or say \u201c{word}\u201d, to finish",
-                  $"Click or say \u201c{word}\u201d",
+                  $"Click anywhere, or say \u201c{word}\u201d to finish",
+                  $"Click anywhere, or say \u201c{word}\u201d",
+                  "Click anywhere to finish",
                   "Click to finish",
               }
             : new[] { "Click anywhere to finish", "Click to finish" };
