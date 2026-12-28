@@ -1476,6 +1476,12 @@ sealed class TrayApp : ApplicationContext
     // fast machine spinning on transcription it gains nothing from.
     private const double DisplayPreviewIntervalSec = 0.6;
 
+    /// <summary>
+    /// Real silence, from the audio, required before a transcript-derived idle signal
+    /// is allowed to end a cycle. The transcript can stall; the microphone cannot.
+    /// </summary>
+    private const double MinSilenceToStopSec = 1.0;
+
 
 
     private static double SpeculativeAfterSeconds(int idleStopSec) =>
@@ -1967,9 +1973,21 @@ sealed class TrayApp : ApplicationContext
                 bool confirmedByPreview =
                     idle.SecondsSinceNewWords - idle.SecondsSincePreview >= idleStopSec;
 
+                // ...and the microphone has to agree.
+                //
+                // Every other term here is derived from transcription, which lags the
+                // speaker by design and has already stalled outright once. When it
+                // does, "no new words" is a statement about the transcriber, not about
+                // whether anyone is still talking - and acting on it cuts the speaker
+                // off mid-sentence. Silence is measured from the audio itself, in real
+                // time, and cannot lag. Nothing stops this cycle while the microphone
+                // can still hear speech.
+                bool micAgrees = rec.SilenceSeconds >= MinSilenceToStopSec;
+
                 bool wordsIdle = idle.HasWordSignal && !previewInFlight
                                  && idle.SecondsSinceNewWords >= idleStopSec
-                                 && confirmedByPreview;
+                                 && confirmedByPreview
+                                 && micAgrees;
                 bool soundIdle = !idle.HasWordSignal && rec.SilenceSeconds >= idleStopSec;
 
                 // Start the real work BEFORE the recorder stops.
@@ -2003,7 +2021,8 @@ sealed class TrayApp : ApplicationContext
                 if (wordsIdle || soundIdle)
                 {
                     Log.Write("AUTO-STOP", wordsIdle
-                        ? $"no new words for {idle.SecondsSinceNewWords:0.0}s (threshold {idleStopSec}s, {idle.WordCount} words)"
+                        ? $"no new words for {idle.SecondsSinceNewWords:0.0}s and {rec.SilenceSeconds:0.0}s silence "
+                          + $"(threshold {idleStopSec}s, {idle.WordCount} words)"
                         : $"no sound for {rec.SilenceSeconds:0.0}s (threshold {idleStopSec}s, no live transcription)");
                     // Stop FIRST, then play. The other way round the microphone is
                     // still open while the finish chime sounds, so the chime lands in
@@ -2063,9 +2082,31 @@ sealed class TrayApp : ApplicationContext
                 displayInFlight = true;
                 lastDisplay = DateTime.UtcNow;
 
-                // Read from where the last pass stopped being sure, not from a fixed
-                // distance behind the end.
+                // Read from where the last pass stopped being sure - but NEVER from so
+                // far back that the window cannot reach the end of the audio.
+                //
+                // The window is capped at DisplayPreviewWindowSec. Anchoring it only to
+                // committedSec meant that as soon as committedSec fell more than that
+                // far behind, the window stopped covering newly spoken audio entirely:
+                // it re-read the same seconds forever, the preview froze on old text,
+                // and - because the auto-stop word signal is taken from this pass -
+                // auto-stop then saw no new words and cut the speaker off mid-sentence.
+                // One stall, both symptoms, after about a window's worth of speech.
+                double recordedSec = rec.TotalBytesWritten / (double)(AudioRecorder.SAMPLE_RATE * 2);
+                double latestStart = Math.Max(0, recordedSec - DisplayPreviewWindowSec);
+
                 double from = committedSec;
+                if (from < latestStart)
+                {
+                    // The settled text has fallen behind the audio. Skip forward so the
+                    // preview keeps tracking live speech; the FINAL pass reads the whole
+                    // recording regardless, so nothing is lost from the actual result.
+                    Log.Write("DISPLAY-PREVIEW-SKIP",
+                        $"committed {committedSec:0.0}s is behind {latestStart:0.0}s - jumping forward");
+                    from = latestStart;
+                    committedSec = latestStart;
+                }
+
                 var winWav = rec.GetWindowWav(from, DisplayPreviewWindowSec, false, out double winSpan);
 
                 _ = Task.Run(async () =>
@@ -2097,10 +2138,16 @@ sealed class TrayApp : ApplicationContext
                             else live.Append(seg.Text);
                         }
 
-                        // Never commit the whole span: with nothing left live the
-                        // next pass would start from the very end and have no audio
-                        // to read until a further PreviewSettleSec had elapsed.
-                        if (newCommitted > from && live.Length > 0)
+                        // Commit whatever settled, INCLUDING a span that settled whole.
+                        //
+                        // This used to refuse to commit unless something was still live,
+                        // to avoid starting the next window at the very end with nothing
+                        // to read. But a whole span settles every time the speaker pauses
+                        // for longer than PreviewSettleSec - and when it did, committedSec
+                        // never advanced, so the next pass re-read exactly the same audio
+                        // and the preview stuck there permanently. Waiting a moment for
+                        // new audio is a far smaller cost than never moving again.
+                        if (newCommitted > from)
                         {
                             committedText += settled.ToString();
                             committedSec = newCommitted;
@@ -2108,6 +2155,11 @@ sealed class TrayApp : ApplicationContext
 
                         var shown = (committedText
                                      + (live.Length > 0 ? live.ToString() : settled.ToString())).Trim();
+
+                        Log.Write("DISPLAY-PREVIEW",
+                            $"{from:0.0}-{from + winSpan:0.0}s of {recordedSec:0.0}s, "
+                            + $"{segs.Count} seg(s), committed to {committedSec:0.0}s, "
+                            + $"{shown.Split((char[])null, StringSplitOptions.RemoveEmptyEntries).Length} words shown");
 
                         if (!string.IsNullOrWhiteSpace(shown))
                         {
