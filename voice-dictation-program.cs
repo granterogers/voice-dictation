@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 // VoiceDictation — Win+\ to record, auto-stops on silence, transcribes & polishes
 // C# / .NET 8 / Windows Forms / NAudio
 // ============================================================================
@@ -571,6 +571,14 @@ sealed class OverlayForm : Form
     // pinned and the top edge rises, so it never creeps over the taskbar or shifts
     // sideways. Growth is eased rather than stepped so it reads as a slide.
     private const int MIN_HEIGHT = 142;
+
+    /// <summary>
+    /// The floor, which moves with the hint. MIN_HEIGHT assumes a one-line hint; a
+    /// two-line one has to be paid for here as well, or the window is a line short
+    /// everywhere the floor is used - and the floor is what an empty overlay gets.
+    /// </summary>
+    private int MinHeight =>
+        MIN_HEIGHT + (_hintLabel is null ? 0 : Math.Max(0, _hintLabel.Height - HINT_H));
     private const int PAD_H = 16;
     // Breathing room. These were tuned when the overlay held a title and a block of
     // text and nothing else; adding the hint line underneath left the transcript
@@ -962,13 +970,16 @@ sealed class OverlayForm : Form
         // and a copy of them in this sum silently stops matching the moment one is
         // tuned. Leaving BottomGap out made the window exactly BottomGap too short,
         // which is enough to lose a whole line off the top of the transcript.
-        int chromeH = PAD_TOP + PAD_BOTTOM + STATUS_H + HINT_H
+        int chromeH = PAD_TOP + PAD_BOTTOM + STATUS_H + _hintLabel.Height
                       + _topRule.Height + _bottomRule.Height
                       + _textLabel.TopGap + _textLabel.BottomGap;
-        int maxWindow = Math.Max(MIN_HEIGHT, (int)(wa.Height * 0.6));
+        int maxWindow = Math.Max(MinHeight, (int)(wa.Height * 0.6));
         maxTextHeight = maxWindow - chromeH;
 
-        if (string.IsNullOrEmpty(text)) return MIN_HEIGHT;
+        // The floor has to move with the hint. A two-line hint that is not paid for
+        // here leaves the empty window one line too short and clips it.
+        int floor = MinHeight;
+        if (string.IsNullOrEmpty(text)) return floor;
 
         // Measured by the control that will draw it, AT THE WIDTH IT WILL DRAW AT.
         //
@@ -982,7 +993,7 @@ sealed class OverlayForm : Form
             : Math.Max(50, Width - PAD_H * 2);
         int textH = _textLabel.MeasureTextOnly(wrapWidth);
 
-        return Math.Clamp(textH + chromeH + 6, MIN_HEIGHT, maxWindow);
+        return Math.Clamp(textH + chromeH + 6, floor, maxWindow);
     }
 
 
@@ -1010,30 +1021,73 @@ sealed class OverlayForm : Form
     /// The hint under the transcript. Shows the keyword actually configured, because
     /// it is settable and naming the wrong word is worse than naming none.
     /// </summary>
-    public void SetHint(bool keywordEnabled, string keyword)
+    public void SetHint(bool keywordEnabled, string keyword, int silenceSec)
     {
-        if (InvokeRequired) { Invoke(() => SetHint(keywordEnabled, keyword)); return; }
+        if (InvokeRequired) { Invoke(() => SetHint(keywordEnabled, keyword, silenceSec)); return; }
 
         var word = keyword?.Trim();
+        bool hasWord = keywordEnabled && !string.IsNullOrWhiteSpace(word);
+        bool hasPause = silenceSec > 0;
 
-        _hintPhrasings = keywordEnabled && !string.IsNullOrWhiteSpace(word)
-            // "Anywhere" is the part that teaches something - that the whole window
-            // is the target, not just the X - so it is the last word to go, not the
-            // first. The comma before "to finish" is dropped ahead of it.
-            ? new[]
-              {
-                  $"Click anywhere, or say \u201c{word}\u201d, to finish",
-                  $"Click anywhere, or say \u201c{word}\u201d to finish",
-                  $"Click anywhere, or say \u201c{word}\u201d",
-                  "Click anywhere to finish",
-                  "Click to finish",
-              }
-            : new[] { "Click anywhere to finish", "Click to finish" };
+        // Every ladder ends the same two ways, because "click anywhere" is the one
+        // route that always works and is the last thing to go. "Anywhere" teaches
+        // that the whole window is the target, not just the X, so the word survives
+        // longer than the trailing "to finish".
+        if (hasWord && hasPause)
+        {
+            _hintPhrasings = new[]
+            {
+                $"Click anywhere, say \u201c{word}\u201d, or pause for {silenceSec}s",
+                $"Click anywhere, say \u201c{word}\u201d, or pause {silenceSec}s",
+                $"Click anywhere, or say \u201c{word}\u201d",
+                "Click anywhere to finish",
+                "Click to finish",
+            };
+            _hintFullCount = 2;
+        }
+        else if (hasWord)
+        {
+            _hintPhrasings = new[]
+            {
+                $"Click anywhere, or say \u201c{word}\u201d, to finish",
+                $"Click anywhere, or say \u201c{word}\u201d to finish",
+                $"Click anywhere, or say \u201c{word}\u201d",
+                "Click anywhere to finish",
+                "Click to finish",
+            };
+            _hintFullCount = 3;
+        }
+        else if (hasPause)
+        {
+            _hintPhrasings = new[]
+            {
+                $"Click anywhere, or just pause for {silenceSec}s, to finish",
+                $"Click anywhere, or pause for {silenceSec}s, to finish",
+                $"Click anywhere, or pause for {silenceSec}s",
+                $"Click anywhere, or pause {silenceSec}s",
+                "Click anywhere to finish",
+                "Click to finish",
+            };
+            _hintFullCount = 4;
+        }
+        else
+        {
+            _hintPhrasings = new[] { "Click anywhere to finish", "Click to finish" };
+            _hintFullCount = 1;
+        }
 
         FitHint();
     }
 
     private float _hintBaseFontSize = 9f;
+    private int _oneLineH = 16;
+
+    /// <summary>
+    /// How many leading phrasings still state EVERY way out of a dictation. Past
+    /// this point a wording has given something up, so a second line is preferred
+    /// to reaching it.
+    /// </summary>
+    private int _hintFullCount = 1;
     private Font _hintFont;
     private string[] _hintPhrasings = { "" };
 
@@ -1053,17 +1107,34 @@ sealed class OverlayForm : Form
 
         int avail = (_hintLabel.Width > 20 ? _hintLabel.Width : Width - PAD_H * 2) - 8;
 
-        foreach (var phrasing in _hintPhrasings)
-            if (Measure(phrasing, _hintBaseFontSize) <= avail)
-            { Apply(phrasing, _hintBaseFontSize); return; }
+        using (var probe = new Font("Segoe UI", _hintBaseFontSize, FontStyle.Bold))
+            _oneLineH = TextRenderer.MeasureText("Ag", probe).Height;
 
-        // Nothing fits at full size. Shrink the shortest wording rather than clip it.
+        // One line, but only among the wordings that still say everything.
+        for (int i = 0; i < _hintFullCount && i < _hintPhrasings.Length; i++)
+            if (Measure(_hintPhrasings[i], _hintBaseFontSize) <= avail)
+            { Apply(_hintPhrasings[i], _hintBaseFontSize, 1); return; }
+
+        // Nothing complete fits on one line. Take a SECOND LINE before dropping any
+        // of the ways out, because each is something the user cannot discover by any
+        // other route - the window is 330px and the keyword is user-configurable, so
+        // one line simply cannot be made to hold them all.
+        int twoLineH = MeasureWrapped(_hintPhrasings[0], _hintBaseFontSize, avail);
+        if (twoLineH <= _oneLineH * 2)
+        { Apply(_hintPhrasings[0], _hintBaseFontSize, 2); return; }
+
+        // Even two lines will not hold it: a keyword long enough to reach here is
+        // beyond helping, so fall back to the reduced wordings on one line.
+        for (int i = _hintFullCount; i < _hintPhrasings.Length; i++)
+            if (Measure(_hintPhrasings[i], _hintBaseFontSize) <= avail)
+            { Apply(_hintPhrasings[i], _hintBaseFontSize, 1); return; }
+
         var shortest = _hintPhrasings[_hintPhrasings.Length - 1];
         for (float size = _hintBaseFontSize - 0.25f; size >= 8.25f; size -= 0.25f)
             if (Measure(shortest, size) <= avail)
-            { Apply(shortest, size); return; }
+            { Apply(shortest, size, 1); return; }
 
-        Apply(shortest, 8.25f);
+        Apply(shortest, 8.25f, 1);
 
         int Measure(string t, float size)
         {
@@ -1071,9 +1142,34 @@ sealed class OverlayForm : Form
             return TextRenderer.MeasureText(t, f).Width;
         }
 
-        void Apply(string t, float size)
+        int MeasureWrapped(string t, float size, int width)
+        {
+            using var f = new Font("Segoe UI", size, FontStyle.Bold);
+            return TextRenderer.MeasureText(t, f, new Size(width, 0),
+                                            TextFormatFlags.WordBreak).Height;
+        }
+
+        void Apply(string t, float size, int lines)
         {
             _hintLabel.Text = t;
+            // HINT_H is one line plus the strip's own margin, so a second line costs
+            // only the line itself.
+            int wanted = HINT_H + (lines > 1 ? _oneLineH * (lines - 1) : 0);
+            if (_hintLabel.Height != wanted)
+            {
+                _hintLabel.Height = wanted;
+
+                // The floor moves with the hint, so a window already sitting on the
+                // old floor has to be let up to meet it. Without this the second
+                // line is taken out of the transcript instead of added to the
+                // window, which is exactly the clipping this hint is meant to avoid.
+                if (_heightFloor < MinHeight) _heightFloor = MinHeight;
+                if (_targetHeight < MinHeight)
+                {
+                    _targetHeight = MinHeight;
+                    if (Visible && !_animTimer.Enabled) _animTimer.Start();
+                }
+            }
 
             // Only ever dispose a font this method created. _hintLabel.Font falls back
             // to the parent's ambient font when none was assigned, and disposing that
@@ -1156,7 +1252,7 @@ sealed class OverlayForm : Form
 
     private void ApplyFrame()
     {
-        int h = Math.Max(MIN_HEIGHT, (int)Math.Round(_animHeight));
+        int h = Math.Max(MinHeight, (int)Math.Round(_animHeight));
 
         if (_renderProbe)
         {
@@ -1191,9 +1287,9 @@ sealed class OverlayForm : Form
         _textLabel.Clear();
         _fullText = "";
 
-        _heightFloor = MIN_HEIGHT;
-        _targetHeight = MIN_HEIGHT;
-        _animHeight = MIN_HEIGHT;
+        _heightFloor = MinHeight;
+        _targetHeight = MinHeight;
+        _animHeight = MinHeight;
 
         var wa = TargetScreen().WorkingArea;
         Left = wa.Right - Width - 12;
@@ -1205,8 +1301,8 @@ sealed class OverlayForm : Form
         _anim = Anim.Entering;
 
         Opacity = _baseOpacity * Smooth(_reveal);
-        SetBounds(Left, _bottomAnchor - MIN_HEIGHT + (int)((1 - Smooth(_reveal)) * (MIN_HEIGHT + 56)),
-                  Width, MIN_HEIGHT);
+        SetBounds(Left, _bottomAnchor - MinHeight + (int)((1 - Smooth(_reveal)) * (MinHeight + 56)),
+                  Width, MinHeight);
 
         TopMost = true;
         Show();
@@ -1914,7 +2010,8 @@ sealed class TrayApp : ApplicationContext
         if (_isRecording) return;   // never fight a real dictation for the window
         if (_overlay.Visible) { _overlay.HideOverlay(); return; }
         _overlay.ApplyColors(_settings);
-        _overlay.SetHint(_settings.StopKeywordEnabled, _settings.StopKeyword);
+        _overlay.SetHint(_settings.StopKeywordEnabled, _settings.StopKeyword,
+                         Math.Max(0, _settings.SilenceTimeoutSec));
         _overlay.ShowOverlay("Listening");
         _overlay.SetText("This is how your words will look while you speak.");
     }
@@ -2192,7 +2289,8 @@ sealed class TrayApp : ApplicationContext
     {
         Log.Write("=== CYCLE START ===");
         PlaySound(_settings.SoundStartPath);
-        _overlay.SetHint(_settings.StopKeywordEnabled, _settings.StopKeyword);
+        _overlay.SetHint(_settings.StopKeywordEnabled, _settings.StopKeyword,
+                         Math.Max(0, _settings.SilenceTimeoutSec));
         _overlay.ShowOverlay("\U0001F3A4 Listening...");
 
         // Warm the local model's prompt cache while the user is still speaking. There

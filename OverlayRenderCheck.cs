@@ -95,7 +95,7 @@ internal static class OverlayRenderCheck
         _ = overlay.Handle;
         overlay.Show();
 
-        overlay.SetHint(keywordOn, keyword);
+        overlay.SetHint(keywordOn, keyword, Math.Max(0, settings.SilenceTimeoutSec));
         overlay.SetStatus(status);
         // Through the same formatter the live preview uses, so the capture shows what
         // the overlay actually renders - paragraph breaks included - rather than a
