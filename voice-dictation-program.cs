@@ -2039,7 +2039,11 @@ sealed class TrayApp : ApplicationContext
                 // off mid-sentence. Silence is measured from the audio itself, in real
                 // time, and cannot lag. Nothing stops this cycle while the microphone
                 // can still hear speech.
-                bool micAgrees = rec.SilenceSeconds >= MinSilenceToStopSec;
+                // It demands the FULL idle threshold of real silence, not a token
+                // amount: the tray text promises "auto-stop after 3s", and with a
+                // shorter requirement a speaker drawing breath mid-sentence could be
+                // cut off on the strength of a transcript that had stopped moving.
+                bool micAgrees = rec.SilenceSeconds >= idleStopSec;
 
                 bool wordsIdle = idle.HasWordSignal && !previewInFlight
                                  && idle.SecondsSinceNewWords >= idleStopSec
@@ -2195,23 +2199,46 @@ sealed class TrayApp : ApplicationContext
                             else live.Append(seg.Text);
                         }
 
-                        // Commit whatever settled, INCLUDING a span that settled whole.
+                        // A FULL window must commit something, stable or not.
                         //
-                        // This used to refuse to commit unless something was still live,
-                        // to avoid starting the next window at the very end with nothing
-                        // to read. But a whole span settles every time the speaker pauses
-                        // for longer than PreviewSettleSec - and when it did, committedSec
-                        // never advanced, so the next pass re-read exactly the same audio
-                        // and the preview stuck there permanently. Waiting a moment for
-                        // new audio is a far smaller cost than never moving again.
+                        // Whisper returns ONE segment for a five-second window of
+                        // continuous speech, and a segment ending at 5.0s in a 5.0s
+                        // window can never satisfy "ends at least PreviewSettleSec
+                        // before the end". So on continuous speech nothing was ever
+                        // stable, committedSec never advanced, and the preview showed a
+                        // rolling five-second view instead of an accumulating
+                        // transcript: 56 words spoken, never more than 21 on screen,
+                        // and the count falling as often as it rose.
+                        //
+                        // That also drove the cut-off. Auto-stop reads its word signal
+                        // from this text, so a count oscillating around twenty reads as
+                        // "no new words" - true of the preview, false of the speaker.
+                        //
+                        // Once the window is full, the audio at its start will never be
+                        // read again. Holding out for a tidier boundary does not get a
+                        // better answer, it just discards the words. Commit them.
+                        bool windowFull = recordedSec - from >= DisplayPreviewWindowSec - 0.25;
+
+                        if (newCommitted <= from && windowFull && live.Length > 0)
+                        {
+                            Log.Write("DISPLAY-PREVIEW-FORCE",
+                                $"full window with no settled segment - committing {winSpan:0.0}s anyway");
+                            settled.Append(live);
+                            live.Clear();
+                            newCommitted = from + winSpan;
+                        }
+
                         if (newCommitted > from)
                         {
                             committedText += settled.ToString();
                             committedSec = newCommitted;
                         }
 
-                        var shown = (committedText
-                                     + (live.Length > 0 ? live.ToString() : settled.ToString())).Trim();
+                        // committedText already holds everything settled, so the live
+                        // edge is all that is added. The previous form fell back to
+                        // appending `settled` when nothing was live, which after the
+                        // commit above printed those words twice.
+                        var shown = (committedText + live.ToString()).Trim();
 
                         Log.Write("DISPLAY-PREVIEW",
                             $"{from:0.0}-{from + winSpan:0.0}s of {recordedSec:0.0}s, "
