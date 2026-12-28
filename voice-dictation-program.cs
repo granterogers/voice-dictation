@@ -437,7 +437,8 @@ sealed class CloseCircle : Control
 sealed class OverlayForm : Form
 {
     private readonly Label _statusLabel;
-    private readonly Label _textLabel;
+    private readonly FadeTextLabel _textLabel;
+    private readonly Label _hintLabel;
     private readonly GradientPanel _panel;
     private readonly CloseCircle _btnClose;
 
@@ -464,6 +465,7 @@ sealed class OverlayForm : Form
 
     // Breathing room between the title and the transcript.
     private const int TITLE_GAP = 10;
+    private const int HINT_H = 22;
 
 
 
@@ -477,7 +479,7 @@ sealed class OverlayForm : Form
     private enum Anim { Hidden, Entering, Idle, Exiting }
     private Anim _anim = Anim.Hidden;
     private double _reveal;                       // 0 = tucked into the tray, 1 = shown
-    private const double REVEAL_STEP = 0.085;     // ~15ms ticks => ~200ms travel
+    private const double REVEAL_STEP = 0.055;     // ~15ms ticks => ~270ms fade
     private readonly System.Windows.Forms.Timer _animTimer;
     private readonly System.Windows.Forms.Timer _topmostTimer;
 
@@ -509,13 +511,28 @@ sealed class OverlayForm : Form
             Padding = new Padding(0, 0, CLOSE_SIZE + 12, 0)
         };
 
-        _textLabel = new Label
+        _textLabel = new FadeTextLabel
         {
             Dock = DockStyle.Fill,
             BackColor = Color.Transparent,
-            AutoSize = false, TextAlign = ContentAlignment.TopLeft, Text = "",
-            // Gap below the title, so the transcript is not crowded against it.
-            Padding = new Padding(0, TITLE_GAP, 0, 0)
+            // Gap below the title, so the transcript is not crowded against it, and
+            // room at the foot for the hint line.
+            TopGap = TITLE_GAP,
+            BottomGap = HINT_H,
+        };
+
+        // How to finish, stated rather than assumed. Both ways out of a dictation
+        // were previously discoverable only by accident: clicking the overlay has
+        // always worked, and the spoken keyword is configurable, so the one word that
+        // actually stops it is whatever the user has set.
+        _hintLabel = new Label
+        {
+            Dock = DockStyle.Bottom,
+            Height = HINT_H,
+            BackColor = Color.Transparent,
+            AutoSize = false,
+            TextAlign = ContentAlignment.MiddleCenter,
+            Text = ""
         };
 
         _btnClose = new CloseCircle
@@ -527,6 +544,7 @@ sealed class OverlayForm : Form
         _btnClose.Click += (_, _) => CloseClicked?.Invoke();
 
         _panel.Controls.Add(_textLabel);
+        _panel.Controls.Add(_hintLabel);
         _panel.Controls.Add(_statusLabel);
         // Parented to the gradient panel, not the form, so its transparent background
         // resolves to the gradient behind it rather than the form's flat colour.
@@ -537,7 +555,7 @@ sealed class OverlayForm : Form
         // Clicking the body means "I've finished speaking". A Click on a child Label or
         // Panel does not bubble to the Form, so every visible surface is wired
         // individually. The X button is deliberately excluded — it cancels instead.
-        foreach (var c in new Control[] { this, _panel, _statusLabel, _textLabel })
+        foreach (var c in new Control[] { this, _panel, _statusLabel, _textLabel, _hintLabel })
         {
             c.Cursor = Cursors.Hand;
             c.Click += (_, _) => BodyClicked?.Invoke();
@@ -745,6 +763,16 @@ sealed class OverlayForm : Form
         _btnClose.Invalidate();
         _textLabel.ForeColor = s.TextColor;
         _textLabel.Font = new Font("Segoe UI", s.OverlayFontSize);
+
+        // Blended halfway to the background rather than a fixed grey: the user
+        // chooses both colours, so any constant would be invisible against some
+        // combinations and glaring against others.
+        _hintLabel.ForeColor = Color.FromArgb(
+            (s.TextColor.R + bg.R) / 2,
+            (s.TextColor.G + bg.G) / 2,
+            (s.TextColor.B + bg.B) / 2);
+        _hintLabel.Font = new Font("Segoe UI", Math.Max(7f, s.OverlayFontSize - 3f),
+                                   FontStyle.Regular);
     }
 
     // ------------------------------------------------------------------ sizing
@@ -770,7 +798,7 @@ sealed class OverlayForm : Form
     private int MeasureRequiredHeight(string text, out int maxTextHeight)
     {
         var wa = TargetScreen().WorkingArea;
-        int chromeH = PAD_TOP + PAD_BOTTOM + STATUS_H + TITLE_GAP;
+        int chromeH = PAD_TOP + PAD_BOTTOM + STATUS_H + TITLE_GAP + HINT_H;
         int maxWindow = Math.Max(MIN_HEIGHT, (int)(wa.Height * 0.6));
         maxTextHeight = maxWindow - chromeH;
 
@@ -785,30 +813,6 @@ sealed class OverlayForm : Form
         return Math.Clamp(measured.Height + chromeH + 6, MIN_HEIGHT, maxWindow);
     }
 
-    // Keep the most recent words when the text outgrows the maximum window height:
-    // during dictation the tail is what the user just said.
-    private string FitToHeight(string text, int maxTextHeight)
-    {
-        int wrapWidth = Math.Max(50, Width - PAD_H * 2);
-
-        Size Measure(string str) => TextRenderer.MeasureText(
-            str, _textLabel.Font, new Size(wrapWidth, int.MaxValue),
-            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
-
-        if (string.IsNullOrEmpty(text) || Measure(text).Height <= maxTextHeight) return text;
-
-        var words = text.Split(' ');
-        int lo = 0, hi = words.Length;
-        while (lo < hi)
-        {
-            int mid = (lo + hi) / 2;
-            if (Measure("… " + string.Join(" ", words.Skip(mid))).Height <= maxTextHeight)
-                hi = mid;
-            else
-                lo = mid + 1;
-        }
-        return "… " + string.Join(" ", words.Skip(lo));
-    }
 
     // Grows to fit, but never shrinks until the next dictation starts.
     //
@@ -822,11 +826,25 @@ sealed class OverlayForm : Form
     // starts small for the next dictation and only ever grows within one.
     private void RelayoutForText()
     {
-        int required = MeasureRequiredHeight(_fullText, out int maxTextHeight);
-        _textLabel.Text = FitToHeight(_fullText, maxTextHeight);
+        _textLabel.SetText(_fullText);
+
+        int required = MeasureRequiredHeight(_fullText, out _);
         _heightFloor = Math.Max(_heightFloor, required);
         _targetHeight = _heightFloor;
         if (Visible && !_animTimer.Enabled) _animTimer.Start();
+    }
+
+    /// <summary>
+    /// The hint under the transcript. Shows the keyword actually configured, because
+    /// it is settable and naming the wrong word is worse than naming none.
+    /// </summary>
+    public void SetHint(bool keywordEnabled, string keyword)
+    {
+        if (InvokeRequired) { Invoke(() => SetHint(keywordEnabled, keyword)); return; }
+
+        _hintLabel.Text = keywordEnabled && !string.IsNullOrWhiteSpace(keyword)
+            ? $"Click anywhere, or say \u201c{keyword.Trim()}\u201d, to finish"
+            : "Click anywhere to finish";
     }
 
     private int _heightFloor = MIN_HEIGHT;
@@ -868,9 +886,12 @@ sealed class OverlayForm : Form
         // distance each tick means a target that changes mid-flight is absorbed without
         // restarting the animation — which matters because live transcription updates
         // the target roughly once a second.
+        // Gentler than it was (0.22). Growth during dictation is the motion the user
+        // watches most, and a slower approach reads as the window expanding to make
+        // room rather than snapping to a new size.
         var diff = _targetHeight - _animHeight;
-        if (Math.Abs(diff) < 0.75) _animHeight = _targetHeight;
-        else { _animHeight += diff * 0.22; busy = true; }
+        if (Math.Abs(diff) < 0.5) _animHeight = _targetHeight;
+        else { _animHeight += diff * 0.14; busy = true; }
 
         ApplyFrame();
 
@@ -884,8 +905,12 @@ sealed class OverlayForm : Form
 
         // At reveal 0 the window sits fully below the work area — i.e. down in the
         // tray — and rises into place as it reveals.
+        // Mostly a fade now. The window used to travel its own height plus 56px,
+        // which at this duration is a lot of movement for something that appears
+        // over whatever the user is working in; a short rise under a fade is calmer
+        // and still gives the overlay a direction to come from.
         int restingTop = _bottomAnchor - h;
-        int slide = (int)Math.Round((1.0 - e) * (h + 56));
+        int slide = (int)Math.Round((1.0 - e) * 28);
 
         SetBounds(Left, restingTop + slide, Width, h);
         Opacity = _baseOpacity * e;
@@ -899,7 +924,7 @@ sealed class OverlayForm : Form
         if (InvokeRequired) { Invoke(() => ShowOverlay(status)); return; }
 
         _statusLabel.Text = status;
-        _textLabel.Text = "";
+        _textLabel.Clear();
         _fullText = "";
 
         _heightFloor = MIN_HEIGHT;
@@ -1578,6 +1603,7 @@ sealed class TrayApp : ApplicationContext
         if (_isRecording) return;   // never fight a real dictation for the window
         if (_overlay.Visible) { _overlay.HideOverlay(); return; }
         _overlay.ApplyColors(_settings);
+        _overlay.SetHint(_settings.StopKeywordEnabled, _settings.StopKeyword);
         _overlay.ShowOverlay("Listening");
         _overlay.SetText("This is how your words will look while you speak.");
     }
@@ -1687,6 +1713,7 @@ sealed class TrayApp : ApplicationContext
     {
         Log.Write("=== CYCLE START ===");
         PlaySound(_settings.SoundStartPath);
+        _overlay.SetHint(_settings.StopKeywordEnabled, _settings.StopKeyword);
         _overlay.ShowOverlay("\U0001F3A4 Listening...");
 
         // Warm the local model's prompt cache while the user is still speaking. There
