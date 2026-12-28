@@ -374,6 +374,38 @@ internal static class LocalWhisper
         }
     }
 
+    /// <summary>
+    /// Loads a model's weights into the factory cache ahead of time.
+    ///
+    /// The factories are cached for the life of the process and only released on
+    /// Quit, so the load cost is paid exactly once - but it was being paid on the
+    /// user's FIRST dictation, where it sits directly between pressing the hotkey
+    /// and seeing any text. Doing it at launch moves that cost off the path the
+    /// user waits on, without adding any steady-state memory: the same weights were
+    /// going to be resident from the first dictation onwards either way.
+    /// </summary>
+    public static async Task Prewarm(GgmlType type, CancellationToken ct = default)
+    {
+        if (!IsInstalled(type)) return;
+
+        await Gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (Factories.ContainsKey(type)) return;
+
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            Factories[type] = WhisperFactory.FromPath(PathFor(type));
+            Log.Write("WHISPER-PREWARM",
+                $"loaded {type} in {sw.ElapsedMilliseconds}ms on {_backend}");
+        }
+        catch (Exception ex)
+        {
+            // Prewarming is an optimisation. If it fails the normal lazy load runs.
+            Log.Write("WHISPER-PREWARM-FAILED", $"{type}: {ex.GetType().Name}: {ex.Message}");
+        }
+        finally { Gate.Release(); }
+    }
+
     public static void Unload()
     {
         foreach (var f in Factories.Values)

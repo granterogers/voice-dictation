@@ -1482,6 +1482,9 @@ sealed class TrayApp : ApplicationContext
     /// </summary>
     private const double MinSilenceToStopSec = 1.0;
 
+    /// <summary>How long after launch the background warm-up waits before loading.</summary>
+    private const int WarmUpDelaySec = 5;
+
 
 
     private static double SpeculativeAfterSeconds(int idleStopSec) =>
@@ -1523,6 +1526,7 @@ sealed class TrayApp : ApplicationContext
         // Must happen before the first model load - the backend order is read once,
         // when the native library is resolved.
         LocalWhisper.ConfigureBackend(_settings.UseGpu);
+        StartWarmUp();
         InitTheme();
         // 30s was too short once recordings could run long: a big WAV upload plus Whisper
         // could exceed it, and the catch fell back to a partial live preview.
@@ -1824,6 +1828,59 @@ sealed class TrayApp : ApplicationContext
         _overlay.HideOverlay();
         Log.Write("CYCLE-ABANDONED", "cancelled by the user");
         Log.Write("=== CYCLE END ===");
+    }
+
+    /// <summary>
+    /// Loads everything offline dictation needs, in the background, shortly after
+    /// launch - so the first dictation does not pay for it.
+    ///
+    /// Measured on a cold start, the first cycle spent about nine seconds between
+    /// the hotkey and the first transcription: roughly 1.5s loading SmallEn, 0.2s
+    /// loading Base, and 4.6s starting and priming llama-server. Every one of those
+    /// is a once-per-process cost that was simply being paid at the worst possible
+    /// moment - while the user was already speaking.
+    ///
+    /// This adds no steady-state memory. Whisper's factories and llama-server both
+    /// stay resident from the first dictation until Quit regardless; warming up only
+    /// decides WHEN they load, not whether. The one case it costs anything is a
+    /// session where the user never dictates at all, which is why it waits for the
+    /// machine to settle after sign-in first and only runs when offline mode is on.
+    /// </summary>
+    private void StartWarmUp()
+    {
+        if (!_settings.OfflineMode) return;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                // Let sign-in finish. Racing Windows' own startup work would make the
+                // whole desktop feel slower to win back a second here.
+                await Task.Delay(TimeSpan.FromSeconds(WarmUpDelaySec)).ConfigureAwait(false);
+
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                Log.Write("WARM-UP", "starting");
+
+                // The recogniser first: it is on the critical path for the live
+                // preview, where the llama model is only needed at the end.
+                await LocalWhisper.Prewarm(LocalWhisper.FinalModel).ConfigureAwait(false);
+                await LocalWhisper.Prewarm(LocalWhisper.PreviewModel).ConfigureAwait(false);
+
+                if (LocalLlmHost.CanRunWithoutDownloading || LocalLlmHost.HasPreferredModel())
+                {
+                    var ep = await LocalLlmHost.EnsureRunning().ConfigureAwait(false);
+                    if (ep is not null)
+                        LocalLlm.PrimeInBackground(ep, _settings.PolishPrompt);
+                }
+
+                Log.Write("WARM-UP", $"ready in {sw.ElapsedMilliseconds}ms");
+            }
+            catch (Exception ex)
+            {
+                // Never allowed to affect anything: the lazy paths all still work.
+                Log.Write("WARM-UP-FAILED", $"{ex.GetType().Name}: {ex.Message}");
+            }
+        });
     }
 
     private async Task RunPipeline()
