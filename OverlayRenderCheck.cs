@@ -47,6 +47,21 @@ internal static class OverlayRenderCheck
                   + "had a chance to review the panel yield numbers I sent over.",
                   true, "transcribe");
 
+            // A LONG dictation, which is where this has actually broken: the window
+            // must grow to its ceiling, keep the most recent words, and never let the
+            // transcript run into the title above or the hint below.
+            Shoot(settings, outDir, $"overlay-{theme}-long.png",
+                  "\U0001F3A4 Listening...",
+                  "Hi Chris, hope you had a good weekend and that the trip went well. "
+                  + "I wanted to come back to you on the panel yield numbers we went "
+                  + "through on Thursday, because having looked at the sawing figures "
+                  + "again I think the shortfall is down to grain matching rather than "
+                  + "anything wrong with the optimiser itself. What I would suggest is "
+                  + "that we revisit the template patterns before the next run, and if "
+                  + "that does not settle it we can look at the processing station "
+                  + "settings together. Let me know what suits you later in the week.",
+                  true, "transcribe");
+
             // Keyword turned off: the hint must not name a word that does nothing.
             Shoot(settings, outDir, $"overlay-{theme}-nokeyword.png",
                   "\U0001F3A4 Listening...",

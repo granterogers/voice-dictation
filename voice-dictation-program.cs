@@ -473,10 +473,13 @@ sealed class OverlayForm : Form
     // The window grows UPWARDS as the transcript gets longer: the bottom edge is
     // pinned and the top edge rises, so it never creeps over the taskbar or shifts
     // sideways. Growth is eased rather than stepped so it reads as a slide.
-    private const int MIN_HEIGHT = 124;
+    private const int MIN_HEIGHT = 140;
     private const int PAD_H = 16;
-    private const int PAD_TOP = 8;          // tight: the title sits near the top edge
-    private const int PAD_BOTTOM = 12;
+    // Breathing room. These were tuned when the overlay held a title and a block of
+    // text and nothing else; adding the hint line underneath left the transcript
+    // pinched between the two with no margin either side of it.
+    private const int PAD_TOP = 12;
+    private const int PAD_BOTTOM = 14;
     private const int CLOSE_SIZE = 34;
 
     // The title row and the close circle share this height so their vertical centres
@@ -484,8 +487,8 @@ sealed class OverlayForm : Form
     private const int STATUS_H = CLOSE_SIZE;
 
     // Breathing room between the title and the transcript.
-    private const int TITLE_GAP = 10;
-    private const int HINT_H = 22;
+    private const int TITLE_GAP = 18;       // between the title row and the transcript
+    private const int HINT_H = 30;          // the hint's strip, including its own margin
 
 
 
@@ -543,7 +546,7 @@ sealed class OverlayForm : Form
             // it again here took the space twice. The window was then sized for three
             // lines while the control could only draw two, and the transcript quietly
             // lost its opening words off the top.
-            BottomGap = 2,
+            BottomGap = 10,
         };
 
         // How to finish, stated rather than assumed. Both ways out of a dictation
@@ -827,7 +830,15 @@ sealed class OverlayForm : Form
     private int MeasureRequiredHeight(string text, out int maxTextHeight)
     {
         var wa = TargetScreen().WorkingArea;
-        int chromeH = PAD_TOP + PAD_BOTTOM + STATUS_H + TITLE_GAP + HINT_H;
+        // Everything that is NOT transcript, taken from the controls themselves rather
+        // than restated as constants here.
+        //
+        // Restating them is how this broke twice: the gaps live on the text control,
+        // and a copy of them in this sum silently stops matching the moment one is
+        // tuned. Leaving BottomGap out made the window exactly BottomGap too short,
+        // which is enough to lose a whole line off the top of the transcript.
+        int chromeH = PAD_TOP + PAD_BOTTOM + STATUS_H + HINT_H
+                      + _textLabel.TopGap + _textLabel.BottomGap;
         int maxWindow = Math.Max(MIN_HEIGHT, (int)(wa.Height * 0.6));
         maxTextHeight = maxWindow - chromeH;
 
@@ -1010,6 +1021,18 @@ sealed class OverlayForm : Form
         AssertTopmost();
         _topmostTimer.Start();
         _animTimer.Start();
+    }
+
+    /// <summary>
+    /// SetText without waiting for the UI thread. For callers that hold a lock or a
+    /// semaphore the UI thread might also want.
+    /// </summary>
+    public void PostText(string text)
+    {
+        if (!IsHandleCreated || IsDisposed) return;
+        try { BeginInvoke(() => SetText(text)); }
+        catch (ObjectDisposedException) { }
+        catch (InvalidOperationException) { }
     }
 
     public void SetText(string text)
@@ -1770,6 +1793,33 @@ sealed class TrayApp : ApplicationContext
         else Apply();
     }
 
+    /// <summary>
+    /// Ends a cycle the user abandoned, releasing everything it still holds.
+    ///
+    /// Both cancel paths used to simply return. That left the live-preview task
+    /// running, and every transcription shares ONE gate - so an abandoned cycle kept
+    /// hold of it, the next cycle's passes queued behind a cycle nobody was waiting
+    /// for, and after two or three cancellations the app stopped responding
+    /// altogether. The log showed it plainly: CYCLE START and "cancel requested" with
+    /// no CYCLE END, ever.
+    ///
+    /// It also never played a sound, so pressing the X gave no feedback at all.
+    /// </summary>
+    private void AbandonCycle(CancellationTokenSource displayCts)
+    {
+        try { displayCts?.Cancel(); } catch { }
+        try { displayCts?.Dispose(); } catch { }
+
+        _activeRecorder = null;
+
+        // The same chime as a normal finish: the dictation is over either way, and
+        // silence reads as the app having hung - which, until now, it had.
+        PlayDoneOnce();
+        _overlay.HideOverlay();
+        Log.Write("CYCLE-ABANDONED", "cancelled by the user");
+        Log.Write("=== CYCLE END ===");
+    }
+
     private async Task RunPipeline()
     {
         Log.Write("=== CYCLE START ===");
@@ -1965,12 +2015,7 @@ sealed class TrayApp : ApplicationContext
                 }
             }
 
-            if (_cancelRequested)
-            {
-                _overlay.HideOverlay();
-                _activeRecorder = null;
-                return;
-            }
+            if (_cancelRequested) { AbandonCycle(displayCts); return; }
 
             // Fire a new live preview when:
             //   - no preview is already running
@@ -2067,7 +2112,13 @@ sealed class TrayApp : ApplicationContext
                         if (!string.IsNullOrWhiteSpace(shown))
                         {
                             displayHasWritten = true;
-                            _overlay.SetText(PreviewText(StripStopKeyword(shown)));
+
+                            // Posted, not sent. SetText marshals with Invoke, which
+                            // BLOCKS this task until the UI thread takes it - and the
+                            // UI thread may itself be waiting on the transcription
+                            // gate this task is holding. Posting cannot deadlock, and
+                            // a preview frame is not worth waiting for anyway.
+                            _overlay.PostText(PreviewText(StripStopKeyword(shown)));
 
                             // Feed the auto-stop signal from HERE as well.
                             //
@@ -2157,11 +2208,7 @@ sealed class TrayApp : ApplicationContext
 
         _activeRecorder = null;
 
-        if (_cancelRequested)
-        {
-            _overlay.HideOverlay();
-            return;
-        }
+        if (_cancelRequested) { AbandonCycle(displayCts); return; }
 
         rec.WaitUntilDone();
 
