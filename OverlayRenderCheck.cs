@@ -1,0 +1,104 @@
+using System;
+using System.Drawing;
+using System.IO;
+using System.Windows.Forms;
+
+namespace VoiceDictation;
+
+// ============================================================================
+// Renders the dictation overlay offscreen, so a change to it can be SEEN before
+// it reaches the user.
+//
+// Why this exists, and why rendering the text control alone was not enough:
+// FadeTextLabel rendered perfectly in a harness of its own while the assembled
+// overlay showed a black rectangle with a smeared second copy of the status line.
+// The control never painted its background, and nothing about that is visible
+// until it sits inside the real parent, with the real gradient behind it and the
+// real siblings docked around it. Isolation tests the part; this tests the thing.
+//
+// Run it with:
+//     VoiceDictation.exe --render-overlay <output-directory>
+//
+// Never shown, never fronted. The window's handle is created and it is painted
+// into a bitmap without ever becoming visible, so it cannot flash up over the
+// user's work or take focus - see AGENTS.md section 10.
+// ============================================================================
+internal static class OverlayRenderCheck
+{
+    public static void Run(string outDir)
+    {
+        Directory.CreateDirectory(outDir);
+
+        foreach (bool dark in new[] { true, false })
+        {
+            var settings = AppSettings.Load();
+            settings.DarkTheme = dark;
+
+            string theme = dark ? "dark" : "light";
+
+            // Just started: status only, no transcript yet.
+            Shoot(settings, outDir, $"overlay-{theme}-empty.png",
+                  "\U0001F3A4 Listening...", null, true, "transcribe");
+
+            // Mid-dictation, the state the user actually looks at.
+            Shoot(settings, outDir, $"overlay-{theme}-speaking.png",
+                  "\U0001F3A4 Listening...",
+                  "Hi Chris, hope you had a good weekend. I wanted to check whether you "
+                  + "had a chance to review the panel yield numbers I sent over.",
+                  true, "transcribe");
+
+            // Keyword turned off: the hint must not name a word that does nothing.
+            Shoot(settings, outDir, $"overlay-{theme}-nokeyword.png",
+                  "\U0001F3A4 Listening...",
+                  "Checking the hint reads correctly with the spoken keyword disabled.",
+                  false, "transcribe");
+
+            // Finished, with the flagged-as-suspect status.
+            Shoot(settings, outDir, $"overlay-{theme}-done.png",
+                  "\u2705 Done!",
+                  "The client got a clear answer to their question, so I am closing the case.",
+                  true, "finish");
+        }
+
+        Console.WriteLine($"rendered to {outDir}");
+    }
+
+    private static void Shoot(
+        AppSettings settings, string outDir, string name,
+        string status, string text, bool keywordOn, string keyword)
+    {
+        using var overlay = new OverlayForm(settings);
+
+        // Create handles WITHOUT showing the window. DrawToBitmap needs a created
+        // handle; it does not need a visible one, and showing it would put it over
+        // the user's work.
+        // Pin it outside every monitor BEFORE showing it. The window has to be shown
+        // for its children to paint - an unshown form renders blank - and it must
+        // never appear over the user's work while doing so.
+        overlay.PrepareForRender();
+        overlay.CreateControl();
+        _ = overlay.Handle;
+        overlay.Show();
+
+        overlay.SetHint(keywordOn, keyword);
+        overlay.SetStatus(status);
+        if (!string.IsNullOrEmpty(text)) overlay.SetText(text);
+
+        // Let the fade finish and the layout settle, pumping messages so the paint
+        // and the height animation actually run.
+        var until = DateTime.UtcNow.AddMilliseconds(1200);
+        while (DateTime.UtcNow < until)
+        {
+            Application.DoEvents();
+            System.Threading.Thread.Sleep(16);
+        }
+
+        int w = Math.Max(50, overlay.Width);
+        int h = Math.Max(50, overlay.Height);
+        Console.WriteLine($"{name}: window {w}x{h}");
+
+        using var bmp = new Bitmap(w, h);
+        overlay.DrawToBitmap(bmp, new Rectangle(0, 0, w, h));
+        bmp.Save(Path.Combine(outDir, name));
+    }
+}

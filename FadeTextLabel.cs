@@ -219,27 +219,65 @@ internal sealed class FadeTextLabel : Control
     }
 
     /// <summary>Height this transcript wants at the given width, including the gaps.</summary>
-    public int MeasureHeight(int width)
+    public int MeasureHeight(int width) => MeasureTextOnly(width) + TopGap + BottomGap;
+
+    /// <summary>
+    /// Height of the wrapped text alone, measured by the SAME layout that paints it.
+    ///
+    /// The owning form used to measure this with TextRenderer, which is GDI, while
+    /// the painting here uses Graphics.MeasureString with GenericTypographic, which
+    /// is GDI+ and gives narrower glyphs. The two disagreed about how many lines the
+    /// text needed, so the window was sized for fewer lines than were drawn and the
+    /// transcript lost its opening words off the top.
+    ///
+    /// One measurement, used for both, cannot disagree with itself.
+    /// </summary>
+    public int MeasureTextOnly(int width)
     {
-        if (_words.Count == 0) return TopGap + BottomGap;
+        if (_words.Count == 0) return 0;
         using var g = CreateGraphics();
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        Layout(g, width, 0, out int needed);
-        return needed + TopGap + BottomGap;
+        Layout(g, Math.Max(10, width), 0, out int needed);
+        return needed;
     }
 
     // ------------------------------------------------------------------- paint
 
+    /// <summary>
+    /// Paints what is behind this control, by asking the parent to draw itself into
+    /// our buffer.
+    ///
+    /// This has to be done by hand. UserPaint plus AllPaintingInWmPaint means WinForms
+    /// does NOT erase the background for us, and BackColor.Transparent only resolves
+    /// against a parent's BackColor - it cannot reproduce a parent that custom-paints,
+    /// which the gradient panel behind this one does.
+    ///
+    /// Leaving it empty did not produce a transparent control, it produced an
+    /// un-erased one: the buffer kept whatever was in it, so the overlay showed a
+    /// black rectangle with a smeared second copy of the status line above it.
+    /// </summary>
     protected override void OnPaintBackground(PaintEventArgs e)
     {
-        // Transparent: the gradient panel behind paints it.
+        if (Parent is null) { base.OnPaintBackground(e); return; }
+
+        var g = e.Graphics;
+        var saved = g.Save();
+        try
+        {
+            // Shift into the parent's coordinates so it draws the region we occupy.
+            g.TranslateTransform(-Left, -Top);
+            using var pe = new PaintEventArgs(g, new Rectangle(Left, Top, Width, Height));
+            InvokePaintBackground(Parent, pe);
+            InvokePaint(Parent, pe);
+        }
+        finally { g.Restore(saved); }
     }
 
     protected override void OnPaint(PaintEventArgs e)
     {
+        var g = e.Graphics;
         if (_words.Count == 0) return;
 
-        var g = e.Graphics;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.SmoothingMode = SmoothingMode.AntiAlias;
 

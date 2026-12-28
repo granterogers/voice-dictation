@@ -24,8 +24,28 @@ namespace VoiceDictation;
 static class Program
 {
     [STAThread]
-    static void Main()
+    static void Main(string[] args)
     {
+        // Renders the REAL overlay offscreen to PNGs and exits. Not a debug leftover:
+        // it is the only way to see this window as the user sees it.
+        //
+        // The dictation overlay cannot be checked by eye while it is being built. It
+        // is WS_EX_NOACTIVATE and topmost, it appears over whatever the user is
+        // working in, and bringing it up to look at it interrupts them - which they
+        // have asked not to happen.
+        //
+        // Rendering the control on its own was tried instead, and was not enough. It
+        // passed while the assembled overlay showed a black rectangle and a smeared
+        // second copy of the status line, because the bug was in how the control
+        // composed with its PARENT. Only the whole window shows that.
+        if (args.Length >= 2 && args[0] == "--render-overlay")
+        {
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            OverlayRenderCheck.Run(args[1]);
+            return;
+        }
+
         using var mutex = new Mutex(true, "VoiceDictation_SingleInstance", out bool isNew);
         if (!isNew) return;
 
@@ -515,10 +535,15 @@ sealed class OverlayForm : Form
         {
             Dock = DockStyle.Fill,
             BackColor = Color.Transparent,
-            // Gap below the title, so the transcript is not crowded against it, and
-            // room at the foot for the hint line.
+            // Gap below the title, so the transcript is not crowded against it.
             TopGap = TITLE_GAP,
-            BottomGap = HINT_H,
+
+            // NOT HINT_H. The hint is a separate control docked to the bottom, so the
+            // strip it occupies is already outside this control's bounds; reserving
+            // it again here took the space twice. The window was then sized for three
+            // lines while the control could only draw two, and the transcript quietly
+            // lost its opening words off the top.
+            BottomGap = 2,
         };
 
         // How to finish, stated rather than assumed. Both ways out of a dictation
@@ -764,14 +789,18 @@ sealed class OverlayForm : Form
         _textLabel.ForeColor = s.TextColor;
         _textLabel.Font = new Font("Segoe UI", s.OverlayFontSize);
 
-        // Blended halfway to the background rather than a fixed grey: the user
-        // chooses both colours, so any constant would be invisible against some
-        // combinations and glaring against others.
+        // A QUARTER of the way to the background, not half. Half was unreadable on a
+        // dark overlay - the hint is meant to be quieter than the transcript, not
+        // hidden, and it is the only place the app states how to finish.
+        //
+        // Blended rather than a fixed grey because the user chooses both colours, so
+        // any constant would be invisible against some combinations and glaring
+        // against others.
         _hintLabel.ForeColor = Color.FromArgb(
-            (s.TextColor.R + bg.R) / 2,
-            (s.TextColor.G + bg.G) / 2,
-            (s.TextColor.B + bg.B) / 2);
-        _hintLabel.Font = new Font("Segoe UI", Math.Max(7f, s.OverlayFontSize - 3f),
+            (s.TextColor.R * 3 + bg.R) / 4,
+            (s.TextColor.G * 3 + bg.G) / 4,
+            (s.TextColor.B * 3 + bg.B) / 4);
+        _hintLabel.Font = new Font("Segoe UI", Math.Max(8.25f, s.OverlayFontSize - 2f),
                                    FontStyle.Regular);
     }
 
@@ -804,13 +833,19 @@ sealed class OverlayForm : Form
 
         if (string.IsNullOrEmpty(text)) return MIN_HEIGHT;
 
-        int wrapWidth = Math.Max(50, Width - PAD_H * 2);
-        var measured = TextRenderer.MeasureText(
-            text, _textLabel.Font,
-            new Size(wrapWidth, int.MaxValue),
-            TextFormatFlags.WordBreak | TextFormatFlags.TextBoxControl);
+        // Measured by the control that will draw it, AT THE WIDTH IT WILL DRAW AT.
+        //
+        // Deriving the width from the form (Width - PAD_H * 2) is close but not equal
+        // to the control's own width, because it sits inside the gradient panel's
+        // padding. A few pixels narrower is enough to push one more word onto a new
+        // line, so the window was sized for fewer lines than were painted and the
+        // transcript lost its opening words off the top.
+        int wrapWidth = _textLabel.Width > 10
+            ? _textLabel.Width
+            : Math.Max(50, Width - PAD_H * 2);
+        int textH = _textLabel.MeasureTextOnly(wrapWidth);
 
-        return Math.Clamp(measured.Height + chromeH + 6, MIN_HEIGHT, maxWindow);
+        return Math.Clamp(textH + chromeH + 6, MIN_HEIGHT, maxWindow);
     }
 
 
@@ -898,9 +933,35 @@ sealed class OverlayForm : Form
         if (!busy && _anim == Anim.Idle) _animTimer.Stop();
     }
 
+    /// <summary>
+    /// Pins the window far outside every monitor and fully opaque, for the offscreen
+    /// render check (OverlayRenderCheck).
+    ///
+    /// It has to be a mode rather than just moving the window, because ApplyFrame
+    /// re-anchors to the work area on EVERY frame: a window merely moved offscreen
+    /// would be dragged straight back over whatever the user is working in, which is
+    /// precisely what must never happen.
+    /// </summary>
+    internal void PrepareForRender()
+    {
+        _renderProbe = true;
+        _reveal = 1.0;
+        _anim = Anim.Idle;
+    }
+
+    private bool _renderProbe;
+
     private void ApplyFrame()
     {
         int h = Math.Max(MIN_HEIGHT, (int)Math.Round(_animHeight));
+
+        if (_renderProbe)
+        {
+            SetBounds(-8000, -8000, Width, h);
+            Opacity = 1.0;
+            return;
+        }
+
         double e = Smooth(Math.Clamp(_reveal, 0, 1));
 
         // At reveal 0 the window sits fully below the work area — i.e. down in the
@@ -1390,7 +1451,7 @@ sealed class TrayApp : ApplicationContext
     // A floor, not a target: a pass is started as soon as the previous one returns,
     // so the real cadence is however fast the model manages. This only stops a very
     // fast machine spinning on transcription it gains nothing from.
-    private const double DisplayPreviewIntervalSec = 0.35;
+    private const double DisplayPreviewIntervalSec = 0.6;
 
 
 
@@ -2007,6 +2068,20 @@ sealed class TrayApp : ApplicationContext
                         {
                             displayHasWritten = true;
                             _overlay.SetText(PreviewText(StripStopKeyword(shown)));
+
+                            // Feed the auto-stop signal from HERE as well.
+                            //
+                            // Every transcription shares one gate. This pass runs far
+                            // more often than the word pass, so it holds that gate
+                            // most of the time and the word pass can go seconds
+                            // without running - during which auto-stop sees no new
+                            // words and cuts the speaker off mid-sentence.
+                            //
+                            // committedText grows monotonically, so its word count is
+                            // exactly the signal auto-stop wants, and taking it here
+                            // means the signal stays fresh no matter which pass won
+                            // the gate.
+                            idle.NoteTranscript(shown);
                         }
                     }
                     catch (OperationCanceledException) { }
