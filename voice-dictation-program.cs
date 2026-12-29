@@ -2371,6 +2371,12 @@ sealed class TrayApp : ApplicationContext
         // each pass still reads only a few seconds of audio.
         string committedText = "";
         double committedSec = 0;
+
+        // Decides when a sighting of the spoken stop phrase is acted on. Fed from
+        // the DISPLAY pass below, which stays current at a fixed cost, rather than
+        // from the word pass, whose cost grows with the dictation - see StopPhraseGate.
+        var stopGate = new StopPhraseGate();
+        stopGate.Reset();
         bool offlineAbort = false;
         long previewAudioBytes = 0;
         var started = DateTime.UtcNow;
@@ -2672,6 +2678,32 @@ sealed class TrayApp : ApplicationContext
                             // means the signal stays fresh no matter which pass won
                             // the gate.
                             idle.NoteTranscript(shown);
+
+                            // The spoken stop phrase, checked HERE.
+                            //
+                            // This pass reads a five-second sliding window at a fixed
+                            // ~0.6s cadence, so the words it returns are current no
+                            // matter how long the dictation has run. The word pass
+                            // that used to own this check re-transcribes the entire
+                            // recording, which on a one-minute dictation meant the
+                            // phrase was noticed many seconds after it was spoken.
+                            // Checking it here costs nothing: the audio is already
+                            // being transcribed for the screen.
+                            if (_settings.StopKeywordEnabled && !stopKeywordHeard
+                                && stopGate.Observe(shown, _settings.StopKeyword,
+                                                    DateTime.UtcNow))
+                            {
+                                stopKeywordHeard = true;
+                                Log.Write("STOP-KEYWORD",
+                                    $"heard \"{_settings.StopKeyword}\" in the display "
+                                    + $"preview after {stopGate.Sightings} sighting(s) "
+                                    + $"- finishing now");
+                                // Stop FIRST, then play: the chime would otherwise
+                                // land in the tail of the recording and come back as
+                                // "[BEEP]".
+                                rec.StopNow();
+                                PlayDoneOnce();
+                            }
                         }
                     }
                     catch (OperationCanceledException) { }
@@ -2712,11 +2744,18 @@ sealed class TrayApp : ApplicationContext
                             // loop below because this is the moment new words arrive;
                             // waiting for the next tick would add a preview interval
                             // (up to 8s) to a feature whose whole point is not waiting.
-                            if (_settings.StopKeywordEnabled
+                            // Backstop only. In offline mode the display pass above
+                            // owns this check and gets there first; this is what
+                            // catches the phrase when there is no display pass to run
+                            // - online mode, or no local model installed. It is slow
+                            // for the reason StopPhraseGate documents, which is why it
+                            // is no longer the primary path.
+                            if (_settings.StopKeywordEnabled && !stopKeywordHeard
                                 && StopKeyword.FindCommand(t, _settings.StopKeyword) >= 0)
                             {
                                 Log.Write("STOP-KEYWORD",
-                                    $"heard \"{_settings.StopKeyword}\" - finishing now");
+                                    $"heard \"{_settings.StopKeyword}\" in the word pass "
+                                    + "- finishing now");
                                 stopKeywordHeard = true;
                                 // Stop FIRST, then play, for the same reason as
                                 // auto-stop: the chime would otherwise land in the tail
