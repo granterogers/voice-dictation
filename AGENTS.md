@@ -79,6 +79,20 @@ generous timeout. The build ends with `Build version: vX.Y.Z`.
 
 **Kill and relaunch without asking.** This is a standing instruction from the user.
 
+**The app is INSTALLED on this machine (since 2026-12-31), so relaunch through
+`install.ps1`, not from `publish\`.** Running the publish copy directly no longer
+works the way it reads: the installed copy under `%LOCALAPPDATA%\Programs\
+VoiceDictation` owns the single-instance mutex, so a freshly built publish exe
+**exits silently** and the user keeps running the OLD build with no error anywhere.
+Nothing in the build output reveals this. Finish a build with:
+
+```powershell
+.\install.ps1 -Silent        # stops the running copy, upgrades it, relaunches it
+```
+
+It preserves `settings.json`, `groq_key.txt` and the log, and skips the 606MB
+`models\` copy when the target already has them, so an upgrade is quick.
+
 ---
 
 ## 4. Versioning
